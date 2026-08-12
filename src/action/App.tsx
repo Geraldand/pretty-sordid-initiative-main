@@ -13,10 +13,7 @@ import addThemeToBody from "../helpers/addThemeToBody";
 import { useTheme } from "@mui/material";
 
 const addIcon = new URL("../assets/add.svg#icon", import.meta.url).toString();
-const removeIcon = new URL(
-  "../assets/remove.svg#icon",
-  import.meta.url,
-).toString();
+
 
 export function App() {
   const [sceneReady, setSceneReady] = useState(false);
@@ -108,8 +105,9 @@ export function App() {
             await OBR.scene.items.updateItems(characterItems, (items) => {
               for (const item of items) {
                 delete item.metadata[getPluginId("metadata")];
-                if (item.text && item.text.plainText && item.text.plainText.toLowerCase().includes("your turn")) {
-                  item.text.plainText = "";
+                const anyItem = item as any;
+                if (anyItem.text && anyItem.text.plainText && anyItem.text.plainText.toLowerCase().includes("your turn")) {
+                  anyItem.text.plainText = "";
                 }
               }
             });
@@ -117,13 +115,13 @@ export function App() {
             // 2. 清除附著在這些角色 Token 上的 "Your turn!" 文字物件
             const attachments = await OBR.scene.items.getItemAttachments(selectedIds);
             const turnTextsToDelete = attachments
-              .filter((att) => (att.text?.plainText || att.name || "").toLowerCase().includes("your turn"))
+              .filter((att) => ((att as any).text?.plainText || att.name || "").toLowerCase().includes("your turn"))
               .map((att) => att.id);
             if (turnTextsToDelete.length > 0) await OBR.scene.items.deleteItems(turnTextsToDelete);
 
             const allItems = await OBR.scene.items.getItems();
             const orphanTurnTexts = allItems
-              .filter((i) => (i.text?.plainText || i.name || "").toLowerCase().includes("your turn") && i.attachedTo && selectedIds.includes(i.attachedTo))
+              .filter((i) => ((i as any).text?.plainText || i.name || "").toLowerCase().includes("your turn") && i.attachedTo && selectedIds.includes(i.attachedTo))
               .map((i) => i.id);
             if (orphanTurnTexts.length > 0) await OBR.scene.items.deleteItems(orphanTurnTexts);
           }

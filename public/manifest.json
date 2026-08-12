@@ -1,5 +1,5 @@
 {
-  "name": "Pretty Sordid",
+  "name": "先攻!",
   "version": "1.6.2",
   "manifest_version": 1,
   "author": "Seamus Finlayson",
@@ -8,7 +8,7 @@
   "description": "Initiative tracking with token icons and a sort button!",
   "background_url": "/background.html", 
   "action": {
-    "title": "Pretty Sordid",
+    "title": "先攻!",
     "icon": "/icon.svg",
     "popover": "/src/action/action.html",
     "height": 129,
