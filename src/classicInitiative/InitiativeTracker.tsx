@@ -48,8 +48,10 @@ function isMetadata(metadata: unknown): metadata is { count: string; active: boo
 
 let globalLastActiveId: string | null = null;
 let globalLastPlayTime: number = 0;
-const turnAudio = new Audio('/turn.mp3'); 
-turnAudio.volume = 0.05; 
+
+// ✅ 修正：使用 import.meta.env.BASE_URL 確保打包後路徑依然正確
+const turnAudio = new Audio(`${import.meta.env.BASE_URL}turn.mp3`); 
+turnAudio.volume = 0.05;
 
 
 
