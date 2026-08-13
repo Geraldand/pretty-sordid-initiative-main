@@ -13,7 +13,8 @@ import { Box } from "@mui/system";
 import { useState } from "react";
 import { getPluginId } from "../helpers/getPluginId";
 import TokenImage from "../components/TokenImage";
-import { focusItem } from "../helpers/findItem";
+// 【新增】：匯入 removeLabel 函式
+import { focusItem, removeLabel } from "../helpers/findItem";
 import { cn } from "../helpers/utils";
 
 type InitiativeListItemProps = {
@@ -42,8 +43,6 @@ export function InitiativeListItem({
     target.select();
   };
 
-  // const [buttonHasHover, setButtonHasHover] = useState(false);
-
   return (
     <ListItem
       key={item.id}
@@ -62,8 +61,6 @@ export function InitiativeListItem({
             sx: {
               textAlign: inputHasFocus ? "center" : "center",
               pt: "5px",
-              // paddingX: 1,
-              // width: "40px",
             },
             style: {
               borderRadius: 8,
@@ -76,7 +73,6 @@ export function InitiativeListItem({
                     ? "rgba(0,0,0,0.15)"
                     : "rgba(255,255,255,0.12)"
                   : "rgba(0,0,0,0)",
-              // backgroundColor: (inputHasFocus)?"rgba(0,0,0,0.2)":"rgba(0,0,0,0)",
               transition: ".1s",
             },
           }}
@@ -105,7 +101,8 @@ export function InitiativeListItem({
       >
         <IconButton
           sx={{ paddingX: 0, paddingY: 0, height: 30, width: 30 }}
-          onClick={() => removeFromInitiative(item.id)}
+          // 【修改】：將該角色是否為當前輪到的狀態 (item.active) 傳遞給移除函式
+          onClick={() => removeFromInitiative(item.id, item.active)}
           tabIndex={-1}
           onDoubleClick={(e) => e.stopPropagation()}
         >
@@ -140,7 +137,8 @@ export function InitiativeListItem({
   );
 }
 
-function removeFromInitiative(itemId: string) {
+// 【修改】：接收 isActive 參數，確保在移除標籤角色時同步刪除 UI 標籤
+function removeFromInitiative(itemId: string, isActive: boolean) {
   OBR.scene.items.getItems([itemId]).then((items) => {
     OBR.scene.items.updateItems(items, (items) => {
       for (const item of items) {
@@ -148,4 +146,8 @@ function removeFromInitiative(itemId: string) {
       }
     });
   });
+
+  if (isActive) {
+    removeLabel();
+  }
 }
