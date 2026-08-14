@@ -1,4 +1,5 @@
-import OBR, { buildLabel } from "@owlbear-rodeo/sdk";
+// 【補回 Vector2 與 Math2】
+import OBR, { Vector2, Math2, buildLabel } from "@owlbear-rodeo/sdk";
 
 export async function deselectText() {
   window.getSelection()?.removeAllRanges();
@@ -13,7 +14,6 @@ export async function selectItem(itemId: string) {
       await OBR.player.select([]); 
     }
   } catch (e) {
-    // 靜默忽略選擇異常
   }
 }
 
@@ -30,18 +30,18 @@ export async function panToItem(itemId: string) {
       OBR.viewport.getScale(),
     ]);
 
-    const position = {
-      x: (viewportWidth / 2) - (bounds.center.x * viewportScale),
-      y: (viewportHeight / 2) - (bounds.center.y * viewportScale),
-    };
+    // 【恢復嚴謹的矩陣轉換，徹底解決抖動/卡頓問題】
+    const boundsAbsoluteCenter = await OBR.viewport.transformPoint(bounds.center);
+    const viewportCenter: Vector2 = { x: viewportWidth / 2, y: viewportHeight / 2 };
+    const absoluteCenter = Math2.subtract(boundsAbsoluteCenter, viewportCenter);
+    const relativeCenter = await OBR.viewport.inverseTransformPoint(absoluteCenter);
+    const viewportPosition = Math2.multiply(relativeCenter, -viewportScale);
 
-    // 傳回 scale 補全 SDK 規範，防範動畫中斷崩潰
     await OBR.viewport.animateTo({
-      position: position,
+      position: viewportPosition,
       scale: viewportScale,
     });
   } catch (e) {
-    // 捕捉並忽略動畫中斷異常
   }
 }
 
@@ -67,17 +67,18 @@ export async function focusItem(itemId: string) {
       OBR.viewport.getScale(),
     ]);
     
-    const position = {
-      x: (viewportWidth / 2) - (bounds.center.x * viewportScale),
-      y: (viewportHeight / 2) - (bounds.center.y * viewportScale),
-    };
+    // 【恢復嚴謹的矩陣轉換】
+    const boundsAbsoluteCenter = await OBR.viewport.transformPoint(bounds.center);
+    const viewportCenter: Vector2 = { x: viewportWidth / 2, y: viewportHeight / 2 };
+    const absoluteCenter = Math2.subtract(boundsAbsoluteCenter, viewportCenter);
+    const relativeCenter = await OBR.viewport.inverseTransformPoint(absoluteCenter);
+    const viewportPosition = Math2.multiply(relativeCenter, -viewportScale);
 
     await OBR.viewport.animateTo({
-      position: position,
+      position: viewportPosition,
       scale: viewportScale,
     });
   } catch (e) {
-    // 捕捉並忽略動畫中斷異常
   }
 }
 
@@ -117,15 +118,12 @@ export async function labelItem(itemId: string) {
 
     await OBR.scene.items.addItems([label]);
   } catch (e) {
-    // 靜默捕捉標籤建立異常
   }
 }
 
 export async function removeLabel() {
   try {
-    // 安全刪除標籤，若標籤不存在亦不會中斷流程
     await OBR.scene.items.deleteItems([labelId]);
   } catch (e) {
-    // 標籤不存在時靜默忽略
   }
 }

@@ -13,7 +13,6 @@ import { Box } from "@mui/system";
 import { useState } from "react";
 import { getPluginId } from "../helpers/getPluginId";
 import TokenImage from "../components/TokenImage";
-// 【新增】：匯入 removeLabel 函式
 import { focusItem, removeLabel } from "../helpers/findItem";
 import { cn } from "../helpers/utils";
 
@@ -23,6 +22,7 @@ type InitiativeListItemProps = {
   showHidden: boolean;
   darkMode: boolean;
   selected: boolean;
+  role: "PLAYER" | "GM"; // 【新增】傳入角色類型
 };
 
 export function InitiativeListItem({
@@ -31,6 +31,7 @@ export function InitiativeListItem({
   showHidden,
   darkMode,
   selected,
+  role,
 }: InitiativeListItemProps) {
   const [inputHasFocus, setInputHasFocus] = useState(false);
   const [inputHasHover, setInputHasHover] = useState(false);
@@ -49,6 +50,7 @@ export function InitiativeListItem({
       secondaryAction={
         <Input
           disableUnderline
+          disabled={role === "PLAYER"} // 【權限限制】玩家禁止修改數值
           sx={{ width: 48 }}
           onFocus={(evt) => {
             setInputHasFocus(true);
@@ -101,8 +103,9 @@ export function InitiativeListItem({
       >
         <IconButton
           sx={{ paddingX: 0, paddingY: 0, height: 30, width: 30 }}
-          // 【修改】：將該角色是否為當前輪到的狀態 (item.active) 傳遞給移除函式
-          onClick={() => removeFromInitiative(item.id, item.active)}
+          // 【權限限制】玩家點擊無效，唯有 GM 可刪除
+          onClick={() => role === "GM" && removeFromInitiative(item.id, item.active)}
+          disabled={role === "PLAYER"}
           tabIndex={-1}
           onDoubleClick={(e) => e.stopPropagation()}
         >
@@ -110,10 +113,12 @@ export function InitiativeListItem({
             <div className="col-start-1 row-start-1 group-hover:opacity-0">
               <TokenImage src={item.url} outline={selected} />
             </div>
-            <CloseIcon
-              className="col-start-1 row-start-1 opacity-0 group-hover:opacity-100"
-              sx={{ height: 30, width: 30 }}
-            />
+            {role === "GM" && (
+              <CloseIcon
+                className="col-start-1 row-start-1 opacity-0 group-hover:opacity-100"
+                sx={{ height: 30, width: 30 }}
+              />
+            )}
           </div>
         </IconButton>
 
@@ -137,7 +142,6 @@ export function InitiativeListItem({
   );
 }
 
-// 【修改】：接收 isActive 參數，確保在移除標籤角色時同步刪除 UI 標籤
 function removeFromInitiative(itemId: string, isActive: boolean) {
   OBR.scene.items.getItems([itemId]).then((items) => {
     OBR.scene.items.updateItems(items, (items) => {
