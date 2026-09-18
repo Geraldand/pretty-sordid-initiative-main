@@ -45,18 +45,18 @@ OBR.onReady(() => {
       OBR.popover.open({
         id: TOAST_ID,
         url: "/src/action/action.html?toast=true",
-        height: 92,
-        width: 250,
+        height: 180,
+        width: 380,
         disableClickAway: true,
         anchorOrigin: { horizontal: "CENTER", vertical: "TOP" },
         transformOrigin: { horizontal: "CENTER", vertical: "TOP" },
       }).catch(() => {});
 
-      // 4 秒後自動關閉卡片
+      // 4. Update close timeout to 15 seconds
       clearTimeout(closeTimeout);
-      closeTimeout = setTimeout(() => {
-        OBR.popover.close(TOAST_ID).catch(() => {});
-      }, 4000);
-    }
+        closeTimeout = setTimeout(() => {
+          OBR.popover.close(TOAST_ID).catch(() => {});
+        }, 15000);
+      }
   });
 });

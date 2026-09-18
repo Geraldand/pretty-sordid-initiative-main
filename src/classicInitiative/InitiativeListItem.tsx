@@ -2,18 +2,16 @@ import ListItem from "@mui/material/ListItem";
 import Input from "@mui/material/Input";
 import ListItemIcon from "@mui/material/ListItemIcon";
 import CloseIcon from "@mui/icons-material/Close";
-
 import VisibilityOffRounded from "@mui/icons-material/VisibilityOffRounded";
-
 import OBR from "@owlbear-rodeo/sdk";
-
 import { InitiativeItem } from "../components/InitiativeItem";
-import { IconButton } from "@mui/material";
+import { IconButton, Typography } from "@mui/material";
 import { Box } from "@mui/system";
 import { useState } from "react";
 import { getPluginId } from "../helpers/getPluginId";
 import TokenImage from "../components/TokenImage";
-import { focusItem, removeLabel } from "../helpers/findItem";
+// 加入 panToItem
+import { focusItem, removeLabel, panToItem } from "../helpers/findItem";
 import { cn } from "../helpers/utils";
 
 type InitiativeListItemProps = {
@@ -22,7 +20,7 @@ type InitiativeListItemProps = {
   showHidden: boolean;
   darkMode: boolean;
   selected: boolean;
-  role: "PLAYER" | "GM"; // 【新增】傳入角色類型
+  role: "PLAYER" | "GM"; 
 };
 
 export function InitiativeListItem({
@@ -44,28 +42,55 @@ export function InitiativeListItem({
     target.select();
   };
 
+  const handleTurnSwitchOrPan = async () => {
+    if (role === "GM") {
+      const items = await OBR.scene.items.getItems();
+      const pluginId = getPluginId("metadata");
+      const updates = items.filter(i => i.metadata[pluginId]);
+      await OBR.scene.items.updateItems(updates, (itemsToUpdate) => {
+        for (const i of itemsToUpdate) {
+          const meta = i.metadata[pluginId] as any;
+          if (meta) {
+            meta.active = (i.id === item.id);
+            if (i.id === item.id) meta.lastActiveTime = Date.now();
+          }
+        }
+      });
+    } else {
+      // 玩家點擊名稱時，移動視角並選取該角色
+      await panToItem(item.id);
+      OBR.player.select([item.id]).catch(() => {});
+    }
+  };
+
   return (
     <ListItem
       key={item.id}
       secondaryAction={
         <Input
           disableUnderline
-          disabled={role === "PLAYER"} // 【權限限制】玩家禁止修改數值
-          sx={{ width: 48 }}
+          disabled={role === "PLAYER"}
+          sx={{ width: 40 }}
           onFocus={(evt) => {
             setInputHasFocus(true);
             handleFocus(evt.target as HTMLInputElement);
           }}
-          onBlur={() => setInputHasFocus(false)}
+          onBlur={(e) => {
+            setInputHasFocus(false);
+            if (e.target.value.trim() === "") {
+              onCountChange("0");
+            }
+          }}
           onMouseEnter={() => setInputHasHover(true)}
           onMouseLeave={() => setInputHasHover(false)}
           inputProps={{
             sx: {
-              textAlign: inputHasFocus ? "center" : "center",
-              pt: "5px",
+              textAlign: "center",
+              pt: "2px",
+              fontSize: "14px",
             },
             style: {
-              borderRadius: 8,
+              borderRadius: 6,
               backgroundColor: inputHasFocus
                 ? darkMode
                   ? "rgba(0,0,0,0.4)"
@@ -89,34 +114,47 @@ export function InitiativeListItem({
       divider
       selected={item.active}
       sx={{
-        padding: 1,
-        pl: "12px",
-        pr: "64px",
+        padding: "4px 8px",
+        pr: "48px",
       }}
       onDoubleClick={() => focusItem(item.id)}
     >
       <Box
         component={"div"}
-        className={cn("grid grid-cols-[30px_1fr] items-center gap-2", {
-          "grid-cols-[30px_20px_1fr]": !item.visible && showHidden,
+        className={cn("grid grid-cols-[24px_1fr] items-center gap-2", {
+          "grid-cols-[24px_20px_1fr]": !item.visible && showHidden,
         })}
       >
         <IconButton
-          sx={{ paddingX: 0, paddingY: 0, height: 30, width: 30 }}
-          // 【權限限制】玩家點擊無效，唯有 GM 可刪除
-          onClick={() => role === "GM" && removeFromInitiative(item.id, item.active)}
-          disabled={role === "PLAYER"}
+          sx={{ 
+            paddingX: 0, 
+            paddingY: 0, 
+            height: 24, 
+            width: 24,
+            // 降低懸停時的濾鏡顏色
+            "&:hover": { backgroundColor: "rgba(255, 255, 255, 0.05)" }
+          }}
+          onClick={async (e) => {
+             e.stopPropagation();
+             if (role === "GM") {
+               removeFromInitiative(item.id, item.active);
+             } else {
+               // 玩家點擊頭像時，移動視角並選取該角色
+               await panToItem(item.id);
+               OBR.player.select([item.id]).catch(() => {});
+             }
+          }}
           tabIndex={-1}
-          onDoubleClick={(e) => e.stopPropagation()}
         >
-          <div className="group grid place-items-center">
-            <div className="col-start-1 row-start-1 group-hover:opacity-0">
+          <div className="group grid place-items-center cursor-pointer">
+            {/* 僅對 GM 保留完全透明的效果，玩家則保留頭像可見度 */}
+            <div className={cn("col-start-1 row-start-1 transition-opacity", role === "GM" && "group-hover:opacity-10")}>
               <TokenImage src={item.url} outline={selected} />
             </div>
             {role === "GM" && (
               <CloseIcon
                 className="col-start-1 row-start-1 opacity-0 group-hover:opacity-100"
-                sx={{ height: 30, width: 30 }}
+                sx={{ height: 20, width: 20 }}
               />
             )}
           </div>
@@ -124,19 +162,27 @@ export function InitiativeListItem({
 
         {!item.visible && showHidden && (
           <ListItemIcon sx={{ minWidth: "20px", opacity: "0.5" }}>
-            <VisibilityOffRounded fontSize="small" />
+            <VisibilityOffRounded sx={{ fontSize: 16 }} />
           </ListItemIcon>
         )}
-        <Box
-          component="div"
+
+        <Typography
+          variant="body2"
+          onClick={handleTurnSwitchOrPan}
           sx={{
-            color:
-              !item.visible && showHidden ? "text.disabled" : "text.primary",
-            pb: "2px",
+            cursor: "pointer",
+            fontWeight: item.active ? "bold" : "normal",
+            fontSize: "14px",
+            color: !item.visible && showHidden ? "text.disabled" : "text.primary",
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            transition: "color 0.2s",
+            "&:hover": { color: "#90caf9" }
           }}
         >
           {item.name}
-        </Box>
+        </Typography>
       </Box>
     </ListItem>
   );
@@ -150,7 +196,6 @@ function removeFromInitiative(itemId: string, isActive: boolean) {
       }
     });
   });
-
   if (isActive) {
     removeLabel();
   }

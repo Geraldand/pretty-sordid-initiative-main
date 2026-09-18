@@ -5,15 +5,10 @@ import Stack from "@mui/material/Stack";
 import IconButton from "@mui/material/IconButton";
 import List from "@mui/material/List";
 import Box from "@mui/material/Box";
-import Paper from "@mui/material/Paper";
-import Typography from "@mui/material/Typography";
-import Button from "@mui/material/Button";
+import Icon from "@mui/material/Icon";
 
 import SkipPreviousRoundedIcon from "@mui/icons-material/SkipPreviousRounded";
 import SkipNextRounded from "@mui/icons-material/SkipNextRounded";
-import ChevronLeftRoundedIcon from "@mui/icons-material/ChevronLeftRounded";
-import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
-import CloseIcon from "@mui/icons-material/Close";
 import TipsAndUpdatesRoundedIcon from "@mui/icons-material/TipsAndUpdatesRounded";
 
 import OBR, { isImage, Item, Metadata } from "@owlbear-rodeo/sdk";
@@ -24,7 +19,7 @@ import { getPluginId } from "../helpers/getPluginId";
 import { InitiativeHeader } from "../components/InitiativeHeader";
 import { isPlainObject } from "../helpers/isPlainObject";
 import { sortFromOrder, sortList, useOrder } from "./sceneOrder";
-import { Icon, useTheme } from "@mui/material";
+import { useTheme } from "@mui/material";
 import {
   ADVANCED_CONTROLS_METADATA_ID,
   DISABLE_NOTIFICATION_METADATA_ID,
@@ -44,7 +39,6 @@ import useSelection from "../helpers/useSelection";
 import HeightMonitor from "../components/HeightMonitor";
 import { RoundControl } from "../components/RoundControl";
 import { broadcastRoundChangeEventMessage } from "../helpers/broadcastRoundImplementation";
-import { dndTips } from "../helpers/dndTips";
 
 function isMetadata(metadata: unknown): metadata is { count: string; active: boolean } {
   return (
@@ -70,14 +64,10 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
   const [initiativeItems, setInitiativeItems] = useState<InitiativeItem[]>([]);
   const [roundCount, setRoundCount] = useState(1);
 
-  // 【小提示控制】預設玩家開啟，且隨機抽選預設提示 index
-  const [showTips, setShowTips] = useState(role === "PLAYER");
-  const [tipIndex, setTipIndex] = useState(Math.floor(Math.random() * dndTips.length));
-
   const selection = useSelection();
   const prevItemsStringRef = useRef<string>("");
+  const tipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // 點擊提示按鈕或關閉時，順帶解鎖音效播放權限
   function unlockAudio() {
     turnAudio.play().then(() => {
       turnAudio.pause();
@@ -312,19 +302,45 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
     });
   }
 
+  // Trigger floating Tip Toast and manage timeout
+  function showTipToast() {
+    unlockAudio();
+    
+    // Clear the previous timeout if it exists
+    if (tipTimeoutRef.current) {
+      clearTimeout(tipTimeoutRef.current);
+    }
+
+    // Append a timestamp to force the iframe to reload and generate a new tip
+    OBR.popover.open({
+      id: getPluginId("tip-toast"),
+      url: `/src/action/action.html?tip=true&t=${Date.now()}`,
+      height: 180, // Increased height
+      width: 380,  // Increased width
+      disableClickAway: true,
+      anchorOrigin: { horizontal: "CENTER", vertical: "TOP" },
+      transformOrigin: { horizontal: "CENTER", vertical: "TOP" },
+    }).catch(() => {});
+    
+    // Automatically close after 15 seconds
+    tipTimeoutRef.current = setTimeout(() => {
+      OBR.popover.close(getPluginId("tip-toast")).catch(() => {});
+    }, 15000);
+  }
+
   const order = useOrder();
   const sortedInitiativeItems = sortFromOrder(initiativeItems, order);
   const themeIsDark = useTheme().palette.mode === "dark";
 
   return (
-    <Box sx={{ position: "relative", height: "100vh" }}>
+    // 在此處加入 backgroundColor 設定
+    <Box sx={{ position: "relative", height: "100vh", backgroundColor: "#222639" }}>
       <Stack height="100%">
         <InitiativeHeader
           subtitle={initiativeItems.length === 0 ? "選擇一個角色以開始先攻" : undefined}
           action={
             <>
-              {/* 【小提示按鈕】所有身份皆可開啟 */}
-              <IconButton onClick={() => { unlockAudio(); setShowTips(true); }}>
+              <IconButton onClick={showTipToast}>
                 <TipsAndUpdatesRoundedIcon color="primary" />
               </IconButton>
 
@@ -350,14 +366,7 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
         <Box sx={{ overflowY: "auto" }}>
           <HeightMonitor 
             onChange={(height) => {
-              // 基礎高度計算
               let calculatedHeight = 66 + Math.max(64, height) + (advancedControls ? 56 : 0);
-              
-              // 【新增】如果正在顯示提示窗，強制給予至少 300px 的高度，避免破圖
-              if (showTips && calculatedHeight < 300) {
-                calculatedHeight = 300;
-              }
-              
               OBR.action.setHeight(calculatedHeight);
             }}
           >
@@ -406,96 +415,6 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
           </Box>
         )}
       </Stack>
-
-      {/* 【小提示遮罩與左右切換選單】 */}
-      {showTips && (
-        <Box
-          sx={{
-            position: "absolute",
-            top: 0, left: 0, right: 0, bottom: 0,
-            backgroundColor: "rgba(0,0,0,0.65)",
-            backdropFilter: "blur(3px)",
-            zIndex: 9999,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            p: 2,
-          }}
-        >
-          <Paper 
-            sx={{ 
-              p: 2.5, 
-              textAlign: "center", 
-              borderRadius: 3, 
-              width: "100%",
-              minHeight: "220px", // 【新增】防止內部內容被壓扁
-              backgroundColor: themeIsDark ? "#2C2C2C" : "#FFFFFF",
-              boxShadow: 6,
-              display: "flex",
-              flexDirection: "column",
-              gap: 1.5
-            }}
-          >
-            <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <Typography variant="subtitle1" sx={{ fontWeight: 'bold' }}>
-                冒險小提示 ({tipIndex + 1}/{dndTips.length})
-              </Typography>
-              <IconButton size="small" onClick={() => { unlockAudio(); setShowTips(false); }}>
-                <CloseIcon fontSize="small" />
-              </IconButton>
-            </Box>
-
-            <Box sx={{ minHeight: "80px", display: "flex", alignItems: "center", justifyContent: "center", px: 1 }}>
-              <Typography variant="body2" sx={{ opacity: 0.9, lineHeight: 1.6 }}>
-                {dndTips[tipIndex]}
-              </Typography>
-            </Box>
-
-            <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <IconButton 
-                onClick={() => {
-                  unlockAudio();
-                  // 隨機抽取一個與當前不同的新提示
-                  setTipIndex((prev) => {
-                    let newTip;
-                    do {
-                      newTip = Math.floor(Math.random() * dndTips.length);
-                    } while (newTip === prev);
-                    return newTip;
-                  });
-                }}
-              >
-                <ChevronLeftRoundedIcon />
-              </IconButton>
-              
-              <Button 
-                variant="outlined" 
-                size="small"
-                onClick={() => { unlockAudio(); setShowTips(false); }} 
-                sx={{ borderRadius: 999 }}
-              >
-                返回
-              </Button>
-
-              <IconButton 
-                onClick={() => {
-                  unlockAudio();
-                  // 隨機抽取一個與當前不同的新提示
-                  setTipIndex((prev) => {
-                    let newTip;
-                    do {
-                      newTip = Math.floor(Math.random() * dndTips.length);
-                    } while (newTip === prev);
-                    return newTip;
-                  });
-                }}
-              >
-                <ChevronRightRoundedIcon />
-              </IconButton>
-            </Box>
-          </Paper>
-        </Box>
-      )}
     </Box>
   );
 }

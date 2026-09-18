@@ -23,6 +23,7 @@
     "@mui/system": "^5.18.0",
     "@owlbear-rodeo/sdk": "^3.0.0",
     "clsx": "^2.1.1",
+    "esbuild": "^0.28.2",
     "eslint-plugin-react": "^7.35.0",
     "react": "^18.3.1",
     "react-dom": "^18.2.0",

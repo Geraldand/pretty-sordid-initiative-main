@@ -129,7 +129,37 @@ export function App() {
       });
     });
   }, [role]);
+  useEffect(() => {
+    if (role !== "GM") return;
 
+    const handleInitiativeResult = (event: any) => {
+      const { tokenId, total } = event.data;
+      if (tokenId && total !== undefined) {
+        OBR.scene.items.updateItems([tokenId], (items) => {
+          for (const item of items) {
+            const initMeta = (item.metadata[getPluginId("metadata")] as any) || {
+              active: false,
+              ready: true,
+              group: 0,
+              groupIndex: -1
+            };
+            initMeta.count = total.toString();
+            item.metadata[getPluginId("metadata")] = initMeta;
+          }
+        });
+      }
+    };
+
+    const unsubscribe = OBR.broadcast.onMessage("rodeo.owlbear.dice/initiative-result", handleInitiativeResult);
+    return () => unsubscribe();
+  }, [role]);
+
+  // 當場景未準備好時顯示基礎標題
+  if (!sceneReady) {
+    return (
+      <InitiativeHeader subtitle="開啟一個場景以使用先攻追蹤器" />
+    );
+  }
   // 當場景未準備好時顯示基礎標題
   if (!sceneReady) {
     return (

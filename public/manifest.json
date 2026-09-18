@@ -5,7 +5,7 @@
   "author": "Seamus Finlayson",
   "homepage_url": "https://github.com/SeamusFinlayson/initiative-tracker",
   "icon": "/logo.png",
-  "description": "Initiative tracking with token icons and a sort button!",
+  "description": "這是一個為 D&D 5e 設計的先攻追蹤器，支援多個玩家與 NPC 的先攻追蹤，並提供了許多方便的功能。",
   "background_url": "/background.html", 
   "action": {
     "title": "先攻!",
