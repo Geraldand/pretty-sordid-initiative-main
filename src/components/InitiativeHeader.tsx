@@ -14,7 +14,7 @@ export function InitiativeHeader({
   return (
     <>
       <CardHeader
-        title="先攻順序"
+        title="先攻"
         action={action}
         titleTypographyProps={{
           sx: {

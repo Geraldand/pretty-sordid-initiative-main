@@ -13,3 +13,48 @@
   filter: drop-shadow(1px 1px 0 #bb99ff) drop-shadow(-1px 1px 0 #bb99ff)
     drop-shadow(1px -1px 0 #bb99ff) drop-shadow(-1px -1px 0 #bb99ff);
 }
+/* src/action/style.css */
+
+@keyframes pulse-concentration {
+  0% {
+    background-color: rgba(144, 202, 249, 0.05);
+    border-left: 3px solid transparent;
+  }
+  50% {
+    background-color: rgba(144, 202, 249, 0.15);
+    border-left: 3px solid rgba(144, 202, 249, 0.8);
+  }
+  100% {
+    background-color: rgba(144, 202, 249, 0.05);
+    border-left: 3px solid transparent;
+  }
+}
+
+.concentration-effect {
+  animation: pulse-concentration 3s infinite ease-in-out;
+}
+/* src/action/style.css */
+@keyframes marquee {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-50%); }
+}
+
+.animate-marquee {
+  display: flex;
+  width: max-content;
+  animation: marquee 10s linear infinite;
+}
+
+.animate-marquee:hover {
+  animation-play-state: paused;
+}
+@keyframes active-pulse {
+  0% { background-color: rgba(144, 202, 249, 0.05); }
+  50% { background-color: rgba(144, 202, 249, 0.25); }
+  100% { background-color: rgba(144, 202, 249, 0.05); }
+}
+
+.active-turn-effect {
+  animation: active-pulse 2.5s infinite ease-in-out;
+  border-left: 3px solid #90caf9;
+}

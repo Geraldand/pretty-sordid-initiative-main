@@ -1,5 +1,5 @@
 // 【補回 Vector2 與 Math2】
-import OBR, { Vector2, Math2, buildLabel } from "@owlbear-rodeo/sdk";
+import OBR, { Vector2, Math2 } from "@owlbear-rodeo/sdk";
 
 export async function deselectText() {
   window.getSelection()?.removeAllRanges();
@@ -55,48 +55,17 @@ export async function focusItem(itemId: string) {
   }
 }
 
-const labelId = "prettySordidActiveLabel";
+const activeEffectId = "prettySordidActiveEffect";
 
-export async function labelItem(itemId: string) {
-  try {
-    const bounds = await OBR.scene.items.getItemBounds([itemId]);
-    const sceneDpi = await OBR.scene.grid.getDpi();
-    const items = await OBR.scene.items.getItems((item) => item.id === itemId);
-    if (!items || items.length === 0) return;
-    
-    const item = items[0];
-
-    const label = buildLabel()
-      .id(labelId)
-      .position({
-        x: bounds.center.x,
-        y: bounds.min.y - sceneDpi / 30,
-      })
-      .style({
-        backgroundColor: "#3D4051",
-        backgroundOpacity: 0.7,
-        cornerRadius: 8,
-        pointerDirection: "DOWN",
-        pointerWidth: (sceneDpi / 150) * 8,
-        pointerHeight: (sceneDpi / 150) * 8,
-      })
-      .maxViewScale(1.5)
-      .minViewScale(0.8)
-      .backgroundOpacity(1)
-      .plainText("輪到你了！")
-      .attachedTo(itemId)
-      .visible(item.visible)
-      .locked(true)
-      .build();
-
-    await OBR.scene.items.addItems([label]);
-  } catch (e) {
-  }
+// Prefix unused parameter with underscore to bypass TS check
+export async function labelItem(_itemId: string) {
+  // Removed canvas effect logic due to SDK rendering limitations
 }
 
 export async function removeLabel() {
   try {
-    await OBR.scene.items.deleteItems([labelId]);
+    await OBR.scene.items.deleteItems([activeEffectId]);
   } catch (e) {
+    console.error(e);
   }
 }

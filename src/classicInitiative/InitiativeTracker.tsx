@@ -1,4 +1,5 @@
-import { labelItem, selectItem, panToItem, focusItem } from "../helpers/findItem";
+import DeleteSweepRoundedIcon from "@mui/icons-material/DeleteSweepRounded";
+import { labelItem, selectItem, panToItem, focusItem, removeLabel } from "../helpers/findItem";
 import { useEffect, useState, useRef } from "react"; 
 
 import Stack from "@mui/material/Stack";
@@ -67,7 +68,28 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
   const selection = useSelection();
   const prevItemsStringRef = useRef<string>("");
   const tipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  function handleClearInitiative() {
+    if (role === "PLAYER") return;
+    
+    // 兩段式確認邏輯
+    if (!confirmClear) {
+      setConfirmClear(true);
+      setTimeout(() => setConfirmClear(false), 3000); // 3秒後自動恢復
+      return;
+    }
 
+    OBR.scene.items.getItems().then((items) => {
+      const updates = items.filter(i => i.metadata[getPluginId("metadata")]);
+      OBR.scene.items.updateItems(updates, (itemsToUpdate) => {
+        for (const i of itemsToUpdate) {
+          delete i.metadata[getPluginId("metadata")];
+        }
+      });
+    });
+    removeLabel();
+    setConfirmClear(false);
+  }
   function unlockAudio() {
     turnAudio.play().then(() => {
       turnAudio.pause();
@@ -193,6 +215,8 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
   function handleSortClick() {
     if (role === "PLAYER") return;
     const sorted = sortList(initiativeItems, sortAscending);
+    let shouldDecrement = false;
+    
     if (initiativeItems.length > 1) {
       const index = sorted.findIndex((initiative) => initiative.active);
       const lastItem = index >= sorted.length - 1;
@@ -200,6 +224,7 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
         const newRoundCount = roundCount + 1;
         updateRoundCount(newRoundCount, setRoundCount);
         broadcastRoundChangeEventMessage(newRoundCount);
+        shouldDecrement = true; // 標記為需要倒數，移除原先的 decrementStatuses
       }
     }
     const nextIndex = 0;
@@ -209,10 +234,7 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
         const active = index === 0;
         if (selectActiveItem === 1 && active && role === "GM") selectItem(item.id);
         if (selectActiveItem === 2 && active) labelItem(item.id);
-        return {
-          ...item,
-          active,
-        };
+        return { ...item, active };
       }),
     );
     OBR.scene.items.updateItems(
@@ -226,6 +248,16 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
             if (i === nextIndex) {
               (metadata as any).lastActiveTime = now;
             }
+            // 整合倒數邏輯以避免競合
+            if (shouldDecrement && (metadata as any).statuses) {
+              const updatedStatuses = ((metadata as any).statuses as any[])
+                .map(status => {
+                  if (status.duration > 0) return { ...status, duration: status.duration - 1 };
+                  return status;
+                })
+                .filter(status => status.duration !== 0);
+              (metadata as any).statuses = updatedStatuses;
+            }
           }
         }
       },
@@ -236,6 +268,7 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
     if (role === "PLAYER") return;
     const sorted = sortFromOrder(initiativeItems, order);
     let newIndex = sorted.findIndex((initiative) => initiative.active) + (next ? 1 : -1);
+    let shouldDecrement = false;
 
     if (newIndex < 0) {
       newIndex = sorted.length + newIndex;
@@ -254,11 +287,12 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
         const newRoundCount = roundCount + 1;
         updateRoundCount(newRoundCount, setRoundCount);
         broadcastRoundChangeEventMessage(newRoundCount);
+        shouldDecrement = true; // 標記需要倒數
       } else {
         broadcastRoundChangeEventMessage(null);
+        shouldDecrement = true;
       }
     }
-
     const now = Date.now();
     setInitiativeItems(
       sorted.map((item, index) => {
@@ -268,7 +302,6 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
         return { ...item, active };
       }),
     );
-
     OBR.scene.items.updateItems(
       sorted.map((init) => init.id),
       (items) => {
@@ -279,6 +312,16 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
             metadata.active = i === newIndex;
             if (i === newIndex) {
               (metadata as any).lastActiveTime = now;
+            }
+            // 整合倒數邏輯以避免競合
+            if (shouldDecrement && (metadata as any).statuses) {
+              const updatedStatuses = ((metadata as any).statuses as any[])
+                .map(status => {
+                  if (status.duration > 0) return { ...status, duration: status.duration - 1 };
+                  return status;
+                })
+                .filter(status => status.duration !== 0);
+              (metadata as any).statuses = updatedStatuses;
             }
           }
         }
@@ -351,6 +394,13 @@ export function InitiativeTracker({ role }: { role: "PLAYER" | "GM" }) {
                     <Icon>
                       {sortAscending ? <SortAscendingIcon darkMode={themeIsDark} /> : <SortDescendingIcon darkMode={themeIsDark} />}
                     </Icon>
+                  </IconButton>
+                  <IconButton 
+                    onClick={handleClearInitiative} 
+                    color={confirmClear ? "warning" : "error"}
+                    sx={{ transition: "0.2s" }}
+                  >
+                    <DeleteSweepRoundedIcon />
                   </IconButton>
                 </>
               )}
