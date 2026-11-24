@@ -1,17 +1,17 @@
 {
   "name": "先攻!",
-  "version": "1.6.2",
+  "version": "2.0.0",
   "manifest_version": 1,
   "author": "Seamus Finlayson",
   "homepage_url": "https://github.com/SeamusFinlayson/initiative-tracker",
   "icon": "/logo.png",
-  "description": "這是一個為 D&D 5e 設計的先攻追蹤器，支援多個玩家與 NPC 的先攻追蹤，並提供了許多方便的功能。",
-  "background_url": "/background.html", 
+  "description": "D&D 5e 戰鬥先攻與探索指揮中樞，支援角色卡即時連動與狀態工坊。",
+  "background_url": "/background.html",
   "action": {
     "title": "先攻!",
     "icon": "/icon.svg",
     "popover": "/src/action/action.html",
-    "height": 129,
-    "width": 250
+    "height": 520,
+    "width": 360
   }
 }

@@ -1,29 +1,33 @@
-// src/hud/TurnToast.tsx
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState } from "react";
 import OBR, { isImage } from "@owlbear-rodeo/sdk";
 import { getPluginId } from "../helpers/getPluginId";
 import { isPlainObject } from "../helpers/isPlainObject";
 import { sortFromOrder, useOrder } from "../classicInitiative/sceneOrder";
-import { dndTips } from "../helpers/dndTips";
-import { DEFAULT_STATUSES } from "../helpers/statusConfig";
-import Tooltip from "@mui/material/Tooltip";
-import { TokenStatus } from "../components/InitiativeItem";
+import { CustomStatusDef, STATUS_TONE_STYLES, findStatusDef } from "../helpers/statusConfig";
+import { InitiativeItem, StatusTone, formatStatusDuration } from "../components/InitiativeItem";
+import { StatusIcon } from "../components/StatusIcon";
+import { extractCharacterSnapshot, CharacterSheetSnapshot } from "../helpers/characterSheetBridge";
+import { openCenteredSubModal } from "../helpers/roomCollabStore";
+import { UNIT_INSPECT_MODAL_ID } from "../modals/UnitInspectModal";
+import { playClickSound } from "../helpers/sound";
 
 function isMetadata(metadata: unknown): metadata is { count: string; active: boolean } {
   return isPlainObject(metadata) && typeof metadata.count === "string" && typeof metadata.active === "boolean";
 }
 
 export function TurnToast() {
-  const [initiativeItems, setInitiativeItems] = useState<any[]>([]);
-  const [customStatuses, setCustomStatuses] = useState<any[]>([]);
+  const [initiativeItems, setInitiativeItems] = useState<InitiativeItem[]>([]);
+  const [sheetMap, setSheetMap] = useState<Record<string, CharacterSheetSnapshot>>({});
+  const [customStatuses, setCustomStatuses] = useState<CustomStatusDef[]>([]);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const order = useOrder();
-  const tip = useMemo(() => dndTips[Math.floor(Math.random() * dndTips.length)], []);
 
-  // 讀取場上 Token 狀態
   useEffect(() => {
     const fetchItems = async () => {
       const items = await OBR.scene.items.getItems();
-      const list: any[] = [];
+      const list: InitiativeItem[] = [];
+      const nextSheets: Record<string, CharacterSheetSnapshot> = {};
+
       for (const item of items) {
         if (isImage(item)) {
           const metadata = item.metadata[getPluginId("metadata")];
@@ -33,145 +37,217 @@ export function TurnToast() {
               count: metadata.count,
               url: item.image.url,
               name: (item as any).text?.plainText || item.name,
+              visible: item.visible,
               active: metadata.active,
-              statuses: (metadata as any).statuses || [],
+              ready: true,
+              group: 0,
+              groupIndex: 0,
+              statuses: Array.isArray((metadata as any).statuses) ? (metadata as any).statuses : [],
             });
+            nextSheets[item.id] = extractCharacterSnapshot(item);
           }
         }
       }
       setInitiativeItems(list);
+      setSheetMap(nextSheets);
+      setHasLoaded(true);
     };
     fetchItems();
     return OBR.scene.items.onChange(fetchItems);
   }, []);
 
-  // 讀取自訂狀態列表以便抓取圖示與說明
   useEffect(() => {
     const loadRoomData = async () => {
       const meta = await OBR.room.getMetadata();
-      const custom = meta[getPluginId("customStatuses")] as any[];
-      if (custom) setCustomStatuses(custom);
+      const custom = meta[getPluginId("customStatuses")] as CustomStatusDef[] | undefined;
+      if (Array.isArray(custom)) setCustomStatuses(custom);
     };
     loadRoomData();
   }, []);
 
   const sortedItems = sortFromOrder(initiativeItems, order);
-  const activeIndex = sortedItems.findIndex(i => i.active);
+  const activeIndex = sortedItems.findIndex((i) => i.active);
+
+  useEffect(() => {
+    if (hasLoaded && (activeIndex === -1 || sortedItems.length === 0)) {
+      OBR.popover.close(getPluginId("turn-toast")).catch(() => {});
+    }
+  }, [hasLoaded, activeIndex, sortedItems.length]);
 
   if (activeIndex === -1 || sortedItems.length === 0) return null;
 
   const currentItem = sortedItems[activeIndex];
-  const nextItem = sortedItems.length > 1 ? sortedItems[(activeIndex + 1) % sortedItems.length] : null;
+  const nextOne = sortedItems.length > 1 ? sortedItems[(activeIndex + 1) % sortedItems.length] : null;
+  const nextTwo = sortedItems.length > 2 ? sortedItems[(activeIndex + 2) % sortedItems.length] : null;
+  const activeStatuses = (currentItem.statuses || []).filter((s) => s.duration !== 0);
+  const currentSheet = sheetMap[currentItem.id];
+  const sheetConc = currentSheet?.concentratingSpell || null;
 
-  const rawActiveStatuses: TokenStatus[] = (currentItem?.statuses || []).filter((s: TokenStatus) => s.duration !== 0);
+  const handleInspect = (tokenId: string) => {
+    playClickSound();
+    openCenteredSubModal(
+      UNIT_INSPECT_MODAL_ID,
+      `inspect=true&id=${encodeURIComponent(tokenId)}`,
+      440,
+      560
+    );
+  };
 
-  let displayStatus: TokenStatus | null = null;
-  if (rawActiveStatuses.length > 0) {
-    const concentrationStatuses = rawActiveStatuses.filter(s => s.isConcentration);
-    
-    if (concentrationStatuses.length > 0) {
-      const randomIndex = Math.floor(Math.random() * concentrationStatuses.length);
-      displayStatus = concentrationStatuses[randomIndex];
-    } else {
-      const randomIndex = Math.floor(Math.random() * rawActiveStatuses.length);
-      displayStatus = rawActiveStatuses[randomIndex];
-    }
+  // Build unified badge items for status strip and marquee
+  const badgeNodes: Array<{
+    key: string;
+    label: string;
+    durationText?: string;
+    tone: StatusTone;
+    iconKey?: string;
+    iconUrl?: string;
+  }> = [];
+
+  if (sheetConc) {
+    badgeNodes.push({
+      key: "sheet-conc",
+      label: `專注:${sheetConc.name}`,
+      tone: "buff",
+      iconKey: "concentration",
+    });
+  }
+  if (currentSheet?.activeFormName) {
+    badgeNodes.push({
+      key: "sheet-form",
+      label: currentSheet.activeFormName,
+      tone: "control",
+      iconKey: "sparkle",
+    });
+  }
+  if (currentSheet && currentSheet.exhaustion > 0) {
+    badgeNodes.push({
+      key: "sheet-exh",
+      label: `力竭 ${currentSheet.exhaustion}`,
+      tone: "lethal",
+      iconKey: "exhaustion",
+    });
+  }
+  for (const st of activeStatuses) {
+    const def = findStatusDef(st.name, customStatuses);
+    badgeNodes.push({
+      key: `st-${st.name}`,
+      label: st.name,
+      durationText: formatStatusDuration(st.duration, st.unit),
+      tone: (st.tone || def?.tone || "control") as StatusTone,
+      iconKey: st.iconKey || def?.iconKey,
+      iconUrl: st.iconUrl || def?.iconUrl,
+    });
   }
 
-  // 封裝眼睛圖示為共用元件
-  const EyeIcon = () => (
-    <svg className="text-yellow-400 opacity-90 shrink-0" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/>
-      <circle cx="12" cy="12" r="3"/>
-    </svg>
-  );
+  const shouldMarquee = badgeNodes.length >= 2;
 
-  // 準備帶有圖示的跑馬燈內容
-  const marqueeContent = (
-    <div className="flex items-center gap-6 shrink-0 px-3">
-      {rawActiveStatuses.map((s, idx) => {
-        const def = DEFAULT_STATUSES.find(d => d.name === s.name) || customStatuses.find(c => c.name === s.name);
-        const iconUrl = s.iconUrl || def?.iconUrl;
+  const renderBadgeList = (suffix: string) => (
+    <div className="flex items-center gap-1.5 pr-3 shrink-0">
+      {badgeNodes.map((b) => {
+        const style = STATUS_TONE_STYLES[b.tone];
         return (
-          <div key={idx} className="flex items-center gap-1.5 shrink-0">
-            {s.isConcentration && <EyeIcon />}
-            {iconUrl ? (
-              <img src={iconUrl} className="w-4 h-4 opacity-90 drop-shadow-sm object-cover rounded-full" alt={s.name} />
-            ) : (
-              <div className="w-4 h-4 rounded-full bg-white/20 flex items-center justify-center text-[9px] font-bold"> </div>
-            )}
-            <span>{s.name} ({s.duration === -1 ? '無限' : `${s.duration} 回合`})</span>
-          </div>
+          <span
+            key={`${b.key}-${suffix}`}
+            style={{ backgroundColor: style.bg, borderColor: style.border, color: style.color }}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold shrink-0"
+          >
+            <StatusIcon iconKey={b.iconKey} iconUrl={b.iconUrl} tone={b.tone} size={10} />
+            <span>{b.label}</span>
+            {b.durationText && <span className="font-mono opacity-80">{b.durationText}</span>}
+          </span>
         );
       })}
-      {/* 增加每輪跑馬燈的垂直間隔線 */}
-      <div className="w-[1px] h-4 bg-white/20 mx-2"></div>
     </div>
   );
 
   return (
-    <div className="relative flex h-full w-full flex-col justify-center overflow-hidden rounded-lg border border-white/10 bg-[#222639] p-4 text-white shadow-lg">
+    <div className="relative flex h-full w-full items-center justify-between gap-3 overflow-hidden rounded-xl border border-white/15 bg-[#1e2235] px-3.5 py-2 text-white shadow-2xl">
+      {/* Current actor clickable section */}
       <button
-        onClick={() => OBR.popover.close(getPluginId("turn-toast"))}
-        className="absolute right-2 top-2 text-white/40 hover:text-white outline-none transition-colors"
+        type="button"
+        onClick={() => handleInspect(currentItem.id)}
+        className="flex items-center gap-2.5 min-w-0 flex-1 text-left outline-none group"
       >
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        <div className="relative shrink-0">
+          <img
+            src={currentItem.url}
+            className={`h-11 w-11 rounded-full border-2 object-cover shadow-md group-hover:scale-105 transition-transform ${
+              currentSheet?.heroicInspiration ? "border-amber-400 inspiration-halo" : "border-[#bb99ff]"
+            }`}
+            alt="current"
+          />
+        </div>
+
+        <div className="flex flex-col min-w-0 flex-1 gap-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-[10px] font-black text-[#bb99ff] shrink-0">當前回合</span>
+            <span className="truncate text-sm font-black group-hover:text-[#bb99ff] transition-colors">
+              {currentItem.name}
+            </span>
+          </div>
+
+          {/* Smooth marquee for active statuses */}
+          {badgeNodes.length > 0 ? (
+            <div
+              className="w-full overflow-hidden"
+              style={{
+                WebkitMaskImage: shouldMarquee
+                  ? "linear-gradient(to right, transparent, black 6%, black 94%, transparent)"
+                  : undefined,
+              }}
+            >
+              {shouldMarquee ? (
+                <div className="toast-marquee-track">
+                  {renderBadgeList("a")}
+                  {renderBadgeList("b")}
+                </div>
+              ) : (
+                renderBadgeList("single")
+              )}
+            </div>
+          ) : (
+            <span className="text-[11px] text-gray-400 truncate">點擊頭像檢視單位狀態</span>
+          )}
+        </div>
       </button>
 
-      <div className={`flex items-start gap-3 ${nextItem ? "mb-2 border-b border-white/10 pb-2" : ""}`}>
-        <img src={currentItem.url} className="h-12 w-12 mt-1 rounded-full border-2 border-blue-400 object-cover shrink-0" alt="current" />
-        
-        <div className="flex flex-1 flex-col overflow-hidden mt-1 min-w-0">
-          <span className="text-xs font-bold text-blue-400">當前行動</span>
-          <span className="truncate text-xl font-bold">{currentItem.name}</span>
-        </div>
-        
-        {displayStatus && (() => {
-          const def = DEFAULT_STATUSES.find(d => d.name === displayStatus?.name) || customStatuses.find(c => c.name === displayStatus?.name);
-          const iconUrl = displayStatus.iconUrl || def?.iconUrl;
-          const desc = def?.description;
-
-          return (
-            <Tooltip title={desc || "無說明"} placement="bottom-end" arrow>
-              <div className="flex items-center gap-3 shrink-0 ml-auto pl-4 border-l border-white/10 cursor-help max-w-[180px]">
-                <div className="flex flex-col items-end overflow-hidden">
-                  <span className="text-[16px] font-bold text-blue-100 truncate w-full text-right">{displayStatus.name}</span>
-                  <span className="text-[12px] font-mono text-blue-300 flex items-center justify-end gap-1.5 whitespace-nowrap">
-                    {displayStatus.isConcentration && <EyeIcon/>}
-                    {displayStatus.isConcentration && <span></span>}
-                    <span>{displayStatus.duration === -1 ? '∞' : displayStatus.duration} 回</span>
-                  </span>
-                </div>
-                {iconUrl ? (
-                  <img src={iconUrl} alt={displayStatus.name} className="w-14 h-14 opacity-90 drop-shadow-md shrink-0 object-cover rounded-full" />
-                ) : (
-                  <div className="w-14 h-14 rounded-full bg-white/20 flex items-center justify-center text-[12px] font-bold text-white shrink-0">自訂</div>
-                )}
-              </div>
-            </Tooltip>
-          );
-        })()}
-      </div>
-
-      {nextItem && (
-        <div className="flex items-center gap-2 opacity-85 mt-1 shrink-0">
-          <span className="min-w-[42px] text-sm font-bold">下一位:</span>
-          <img src={nextItem.url} className="h-6 w-6 rounded-full object-cover shrink-0" alt="next" />
-          <span className="max-w-[150px] truncate text-sm">{nextItem.name}</span>
+      {/* Upcoming two actors */}
+      {(nextOne || nextTwo) && (
+        <div className="flex items-center gap-1.5 pl-3 border-l border-white/10 shrink-0">
+          {nextOne && (
+            <button
+              type="button"
+              onClick={() => handleInspect(nextOne.id)}
+              className="flex items-center gap-1.5 px-2 py-1 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 transition-colors outline-none max-w-[100px]"
+            >
+              <img src={nextOne.url} className="h-6 w-6 rounded-full object-cover shrink-0" alt={nextOne.name} />
+              <span className="truncate text-[11px] font-bold text-gray-200">{nextOne.name}</span>
+            </button>
+          )}
+          {nextTwo && (
+            <button
+              type="button"
+              onClick={() => handleInspect(nextTwo.id)}
+              className="flex items-center gap-1.5 px-2 py-1 rounded-xl bg-white/5 hover:bg-white/15 border border-white/5 transition-colors outline-none opacity-75 hover:opacity-100 max-w-[92px]"
+            >
+              <img src={nextTwo.url} className="h-5 w-5 rounded-full object-cover shrink-0" alt={nextTwo.name} />
+              <span className="truncate text-[11px] font-bold text-gray-300">{nextTwo.name}</span>
+            </button>
+          )}
         </div>
       )}
-      {displayStatus && rawActiveStatuses.length > 0 ? (
-        <div className="relative w-full mt-1 text-[13px] font-medium text-blue-200 overflow-hidden flex">
-          <div className="animate-marquee flex shrink-0">
-            {marqueeContent}
-            {marqueeContent}
-          </div>
-        </div>
-      ) : (
-        <div className="line-clamp-2 text-sm font-medium text-gray-400 tracking-wide mt-1">
-          {tip}
-        </div>
-      )}
+
+      {/* Compact close button */}
+      <button
+        type="button"
+        onClick={() => OBR.popover.close(getPluginId("turn-toast"))}
+        className="w-6 h-6 rounded-lg flex items-center justify-center text-white/40 hover:text-white hover:bg-white/10 transition-colors outline-none shrink-0"
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M18 6 6 18" />
+          <path d="m6 6 12 12" />
+        </svg>
+      </button>
     </div>
   );
 }

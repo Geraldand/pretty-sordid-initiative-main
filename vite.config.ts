@@ -10,7 +10,8 @@ export default defineConfig({
       input: {
         action: resolve(__dirname, "src/action/action.html"),
         settings: resolve(__dirname, "src/settings/settings.html"),
-        background: resolve(__dirname, "background.html"), // 對準根目錄的 background.html
+        status: resolve(__dirname, "src/status/status.html"),
+        background: resolve(__dirname, "background.html"),
       },
     },
   },

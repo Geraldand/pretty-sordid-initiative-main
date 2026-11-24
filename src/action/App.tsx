@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
-
-import OBR, { Metadata, Player } from "@owlbear-rodeo/sdk";
+import { useEffect, useState, useRef } from "react";
+import OBR, { isImage, Item, Metadata, Player } from "@owlbear-rodeo/sdk";
+import { Avatar, Box, Button, Chip, Stack, Typography, useTheme } from "@mui/material";
+import ShieldRoundedIcon from "@mui/icons-material/ShieldRounded";
+import ExploreRoundedIcon from "@mui/icons-material/ExploreRounded";
+import PersonPinRoundedIcon from "@mui/icons-material/PersonPinRounded";
 import { InitiativeHeader } from "../components/InitiativeHeader";
 import { InitiativeTracker } from "../classicInitiative/InitiativeTracker";
 import {
@@ -8,20 +11,42 @@ import {
   ZIPPER_INITIATIVE_ENABLED_METADATA_ID,
 } from "../helpers/metadataHelpers";
 import { ZipperInitiative } from "../zipperInitiative/ZipperInitiative";
+import { ExplorationPanel } from "../exploration/ExplorationPanel";
 import { getPluginId } from "../helpers/getPluginId";
 import addThemeToBody from "../helpers/addThemeToBody";
-import { useTheme } from "@mui/material";
+import { extractCharacterSnapshot } from "../helpers/characterSheetBridge";
+import {
+  DEFAULT_COLLAB_STATE,
+  TIME_PERIODS,
+  RoomCollabState,
+  parseCollabState,
+  getBoundTokenId,
+  setBoundTokenId,
+} from "../helpers/roomCollabStore";
+import { playClickSound } from "../helpers/sound";
 
 const addIcon = new URL("../assets/add.svg#icon", import.meta.url).toString();
 
+interface BindableCharacter {
+  id: string;
+  name: string;
+  url: string;
+}
 
 export function App() {
   const [sceneReady, setSceneReady] = useState(false);
   const [zipperInitiativeEnabled, setZipperInitiativeEnabled] = useState(false);
   const [role, setRole] = useState<"GM" | "PLAYER">("PLAYER");
+  const [activeMode, setActiveMode] = useState<"combat" | "exploration">("combat");
+  const [collabState, setCollabState] = useState<RoomCollabState>(DEFAULT_COLLAB_STATE);
+  const [hasUnreadExploration, setHasUnreadExploration] = useState(false);
 
+  const [partyChoices, setPartyChoices] = useState<BindableCharacter[]>([]);
+  const [boundTokenId, setLocalBoundTokenId] = useState<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+
+  const lastSeenCheckIdRef = useRef<string>("");
   const theme = useTheme();
-
   addThemeToBody(theme.palette.mode);
 
   useEffect(() => {
@@ -30,9 +55,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const handlePlayerChange = (player: Player) => {
-      setRole(player.role);
-    };
+    const handlePlayerChange = (player: Player) => setRole(player.role);
     OBR.player.getRole().then(setRole);
     return OBR.player.onChange(handlePlayerChange);
   }, []);
@@ -43,13 +66,61 @@ export function App() {
         readBooleanFromMetadata(
           roomMetadata,
           ZIPPER_INITIATIVE_ENABLED_METADATA_ID,
-          zipperInitiativeEnabled,
-        ),
+          zipperInitiativeEnabled
+        )
       );
+      const parsed = parseCollabState(roomMetadata);
+      setCollabState(parsed);
+
+      if (
+        parsed.groupCheck.active &&
+        parsed.groupCheck.checkId &&
+        parsed.groupCheck.checkId !== lastSeenCheckIdRef.current
+      ) {
+        lastSeenCheckIdRef.current = parsed.groupCheck.checkId;
+        setHasUnreadExploration(true);
+      }
     };
     OBR.room.getMetadata().then(handleRoomMetadataChange);
     return OBR.room.onMetadataChange(handleRoomMetadataChange);
   }, []);
+
+  useEffect(() => {
+    if (!sceneReady) return;
+    setLocalBoundTokenId(getBoundTokenId());
+
+    const parseParty = (items: Item[]) => {
+      const candidates: Array<BindableCharacter & { isPlayerCat: boolean }> = [];
+      for (const item of items) {
+        if (!isImage(item) || (item.layer !== "CHARACTER" && item.layer !== "MOUNT")) continue;
+        if (!item.visible) continue;
+        const meta = (item.metadata || {}) as Record<string, any>;
+        if (Object.keys(meta).some((k) => k.startsWith("eu.armindo.embers"))) continue;
+        const snap = extractCharacterSnapshot(item);
+        if (!snap.hasSheet || snap.sheetPermission !== "edit") continue;
+        candidates.push({
+          id: item.id,
+          name: (item as any).text?.plainText || item.name || "未命名",
+          url: item.image.url,
+          isPlayerCat: snap.sheetCategory === "player",
+        });
+      }
+      const prioritized = candidates.some((c) => c.isPlayerCat)
+        ? candidates.filter((c) => c.isPlayerCat)
+        : candidates;
+      setPartyChoices(prioritized);
+    };
+
+    OBR.scene.items.getItems().then(parseParty);
+    return OBR.scene.items.onChange(parseParty);
+  }, [sceneReady]);
+
+  useEffect(() => {
+    if (activeMode === "exploration") {
+      setHasUnreadExploration(false);
+      OBR.action.setHeight(580).catch(() => {});
+    }
+  }, [activeMode]);
 
   useEffect(() => {
     OBR.onReady(() => {
@@ -58,9 +129,8 @@ export function App() {
         icons: [
           {
             icon: addIcon,
-            label: "切換先攻狀態 (新增/移除)",
+            label: "切換先攻狀態",
             filter: {
-              // 只要選取的物件中，包含「角色」或「坐騎」圖層，選單就會出現
               some: [
                 { key: "layer", value: "CHARACTER", coordinator: "||" },
                 { key: "layer", value: "MOUNT" },
@@ -70,22 +140,16 @@ export function App() {
           },
         ],
         async onClick(context) {
-          // 🎯 核心修復：只過濾出 CHARACTER (角色) 與 MOUNT (坐騎) 圖層的 Token
-          // 自動排除所有 ATTACHMENT (附屬物件)、TEXT (文字) 等非角色圖層
           const characterItems = context.items.filter(
             (item) => item.layer === "CHARACTER" || item.layer === "MOUNT"
           );
-
-          // 如果沒有任何角色 Token 被選中，直接返回不處理
           if (characterItems.length === 0) return;
 
-          // 判斷選取的角色 Token 中，是否有人還沒加入先攻
           const hasUnadded = characterItems.some(
             (item) => item.metadata[getPluginId("metadata")] === undefined
           );
 
           if (hasUnadded) {
-            // --- 狀況 A：只將還沒加入先攻的角色 Token 新增進去 ---
             OBR.scene.items.updateItems(characterItems, (items) => {
               for (const item of items) {
                 if (item.metadata[getPluginId("metadata")] === undefined) {
@@ -98,76 +162,180 @@ export function App() {
               }
             });
           } else {
-            // --- 狀況 B：全部選中的角色 Token 都在先攻裡，則將這些角色 Token 移除 ---
             const selectedIds = characterItems.map((item) => item.id);
-
-            // 1. 移除先攻 metadata
             await OBR.scene.items.updateItems(characterItems, (items) => {
               for (const item of items) {
                 delete item.metadata[getPluginId("metadata")];
-                const anyItem = item as any;
-                if (anyItem.text && anyItem.text.plainText && anyItem.text.plainText.toLowerCase().includes("your turn")) {
-                  anyItem.text.plainText = "";
-                }
               }
             });
-
-            // 2. 清除附著在這些角色 Token 上的 "Your turn!" 文字物件
             const attachments = await OBR.scene.items.getItemAttachments(selectedIds);
             const turnTextsToDelete = attachments
               .filter((att) => ((att as any).text?.plainText || att.name || "").toLowerCase().includes("your turn"))
               .map((att) => att.id);
             if (turnTextsToDelete.length > 0) await OBR.scene.items.deleteItems(turnTextsToDelete);
-
-            const allItems = await OBR.scene.items.getItems();
-            const orphanTurnTexts = allItems
-              .filter((i) => ((i as any).text?.plainText || i.name || "").toLowerCase().includes("your turn") && i.attachedTo && selectedIds.includes(i.attachedTo))
-              .map((i) => i.id);
-            if (orphanTurnTexts.length > 0) await OBR.scene.items.deleteItems(orphanTurnTexts);
           }
         },
       });
     });
   }, [role]);
-  useEffect(() => {
-    if (role !== "GM") return;
 
-    const handleInitiativeResult = (event: any) => {
-      const { tokenId, total } = event.data;
-      if (tokenId && total !== undefined) {
-        OBR.scene.items.updateItems([tokenId], (items) => {
-          for (const item of items) {
-            const initMeta = (item.metadata[getPluginId("metadata")] as any) || {
-              active: false,
-              ready: true,
-              group: 0,
-              groupIndex: -1
-            };
-            initMeta.count = total.toString();
-            item.metadata[getPluginId("metadata")] = initMeta;
-          }
-        });
-      }
-    };
-
-    const unsubscribe = OBR.broadcast.onMessage("rodeo.owlbear.dice/initiative-result", handleInitiativeResult);
-    return () => unsubscribe();
-  }, [role]);
-
-  // 當場景未準備好時顯示基礎標題
   if (!sceneReady) {
-    return (
-      <InitiativeHeader subtitle="開啟一個場景以使用先攻追蹤器" />
-    );
-  }
-  // 當場景未準備好時顯示基礎標題
-  if (!sceneReady) {
-    return (
-      <InitiativeHeader subtitle="開啟一個場景以使用先攻追蹤器" />
-    );
+    return <InitiativeHeader subtitle="開啟一個場景以使用指揮中樞" />;
   }
 
-  if (zipperInitiativeEnabled) return <ZipperInitiative role={role} />;
+  const boundChar = partyChoices.find((c) => c.id === boundTokenId) || null;
+  const currentPeriod = TIME_PERIODS[collabState.timeIndex] || TIME_PERIODS[1];
 
-  return <InitiativeTracker role={role} />;
+  return (
+    <Box
+      sx={{
+        display: "flex",
+        flexDirection: "column",
+        height: "100vh",
+        background: currentPeriod.pageBackground,
+        transition: "background 0.6s ease",
+        overflow: "hidden",
+      }}
+    >
+      {/* Top mode switcher */}
+      <Box sx={{ px: 1.5, pt: 1.15, pb: 0.75, flexShrink: 0 }}>
+        <Box
+          sx={{
+            display: "grid",
+            gridTemplateColumns: "1fr 1fr",
+            gap: 0.5,
+            p: 0.45,
+            borderRadius: 99,
+            bgcolor: "rgba(0,0,0,0.3)",
+            border: "1px solid rgba(255,255,255,0.08)",
+          }}
+        >
+          <Button
+            size="small"
+            startIcon={<ShieldRoundedIcon sx={{ fontSize: 15 }} />}
+            onClick={() => {
+              playClickSound();
+              setActiveMode("combat");
+            }}
+            sx={{
+              borderRadius: 99,
+              fontSize: 12,
+              fontWeight: "bold",
+              py: 0.45,
+              bgcolor: activeMode === "combat" ? "#bb99ff" : "transparent",
+              color: activeMode === "combat" ? "#0f172a" : "rgba(255,255,255,0.68)",
+              "&:hover": { bgcolor: activeMode === "combat" ? "#a78bfa" : "rgba(255,255,255,0.06)" },
+            }}
+          >
+            戰鬥先攻
+          </Button>
+          <Button
+            size="small"
+            startIcon={<ExploreRoundedIcon sx={{ fontSize: 15 }} />}
+            onClick={() => {
+              playClickSound();
+              setActiveMode("exploration");
+              setHasUnreadExploration(false);
+            }}
+            sx={{
+              borderRadius: 99,
+              fontSize: 12,
+              fontWeight: "bold",
+              py: 0.45,
+              bgcolor: activeMode === "exploration" ? "#bb99ff" : "transparent",
+              color: activeMode === "exploration" ? "#0f172a" : "rgba(255,255,255,0.68)",
+              "&:hover": { bgcolor: activeMode === "exploration" ? "#a78bfa" : "rgba(255,255,255,0.06)" },
+            }}
+          >
+            探索中樞
+            {hasUnreadExploration && activeMode !== "exploration" && (
+              <span
+                className="status-orb-pulse"
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: "50%",
+                  backgroundColor: "#34d399",
+                  marginLeft: 6,
+                  display: "inline-block",
+                }}
+              />
+            )}
+          </Button>
+        </Box>
+
+        {/* Compact player self-binding bar */}
+        {role === "PLAYER" && partyChoices.length > 0 && (
+          <Box sx={{ mt: 0.7 }}>
+            {!pickerOpen ? (
+              <Stack
+                direction="row"
+                alignItems="center"
+                justifyContent="space-between"
+                onClick={() => {
+                  playClickSound();
+                  setPickerOpen(true);
+                }}
+                sx={{
+                  px: 1.25,
+                  py: 0.45,
+                  borderRadius: 99,
+                  cursor: "pointer",
+                  bgcolor: boundChar ? "rgba(56,189,248,0.12)" : "rgba(251,191,36,0.14)",
+                  border: boundChar ? "1px solid rgba(56,189,248,0.3)" : "1px solid rgba(251,191,36,0.35)",
+                }}
+              >
+                <Stack direction="row" alignItems="center" spacing={0.75} sx={{ minWidth: 0 }}>
+                  {boundChar ? (
+                    <Avatar src={boundChar.url} sx={{ width: 18, height: 18 }} />
+                  ) : (
+                    <PersonPinRoundedIcon sx={{ fontSize: 16, color: "#fcd34d" }} />
+                  )}
+                  <Typography sx={{ fontSize: 11, fontWeight: "bold", color: boundChar ? "#7dd3fc" : "#fcd34d" }} noWrap>
+                    {boundChar ? `我的角色：${boundChar.name}` : "點此綁定你的冒險角色"}
+                  </Typography>
+                </Stack>
+                <Typography sx={{ fontSize: 10, color: "rgba(255,255,255,0.5)", flexShrink: 0 }}>
+                  切換
+                </Typography>
+              </Stack>
+            ) : (
+              <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap sx={{ p: 0.75, borderRadius: 2.5, bgcolor: "rgba(0,0,0,0.32)" }}>
+                {partyChoices.map((ch) => (
+                  <Chip
+                    key={ch.id}
+                    size="small"
+                    avatar={<Avatar src={ch.url} />}
+                    label={ch.name}
+                    onClick={() => {
+                      playClickSound();
+                      setBoundTokenId(ch.id);
+                      setLocalBoundTokenId(ch.id);
+                      setPickerOpen(false);
+                    }}
+                    sx={{
+                      fontSize: 11,
+                      fontWeight: "bold",
+                      bgcolor: boundTokenId === ch.id ? "#38bdf8" : "rgba(255,255,255,0.08)",
+                      color: boundTokenId === ch.id ? "#0f172a" : "white",
+                    }}
+                  />
+                ))}
+              </Stack>
+            )}
+          </Box>
+        )}
+      </Box>
+
+      <Box sx={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
+        {activeMode === "exploration" ? (
+          <ExplorationPanel role={role} boundTokenId={boundTokenId} />
+        ) : zipperInitiativeEnabled ? (
+          <ZipperInitiative role={role} />
+        ) : (
+          <InitiativeTracker role={role} boundTokenId={boundTokenId} />
+        )}
+      </Box>
+    </Box>
+  );
 }

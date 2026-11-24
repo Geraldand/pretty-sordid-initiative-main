@@ -1,18 +1,25 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import OBR from "@owlbear-rodeo/sdk";
 import { App } from "./App";
 import { TurnToast } from "../hud/TurnToast";
-import { TipToast } from "../hud/TipToast"; // Add this line
+import { TipToast } from "../hud/TipToast";
+import { UnitInspectModal } from "../modals/UnitInspectModal";
+import { TimeCommandModal } from "../modals/TimeCommandModal";
+import { SlideshowModal } from "../modals/SlideshowModal";
 import { PluginGate } from "../components/PluginGate";
 import { PluginThemeProvider } from "../components/PluginThemeProvider";
 import "../index.css";
 import "./style.css";
 import { handleSetRoundNumberMessage } from "../helpers/broadcastRoundImplementation";
 import { updateRoundCount } from "../helpers/metadataHelpers";
-import OBR from "@owlbear-rodeo/sdk";
 
-const isToast = new URLSearchParams(window.location.search).get("toast") === "true";
-const isTip = new URLSearchParams(window.location.search).get("tip") === "true"; // Add this line
+const params = new URLSearchParams(window.location.search);
+const isToast = params.get("toast") === "true";
+const isTip = params.get("tip") === "true";
+const isInspect = params.get("inspect") === "true";
+const isTime = params.get("time") === "true";
+const isSlideshow = params.get("slideshow") === "true";
 
 OBR.onReady(() => {
   handleSetRoundNumberMessage((data) => {
@@ -20,12 +27,19 @@ OBR.onReady(() => {
   });
 });
 
+function renderRouteView() {
+  if (isToast) return <TurnToast />;
+  if (isTip) return <TipToast />;
+  if (isInspect) return <UnitInspectModal />;
+  if (isTime) return <TimeCommandModal />;
+  if (isSlideshow) return <SlideshowModal />;
+  return <App />;
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <PluginGate>
-      <PluginThemeProvider>
-        {isToast ? <TurnToast /> : isTip ? <TipToast /> : <App />}
-      </PluginThemeProvider>
+      <PluginThemeProvider>{renderRouteView()}</PluginThemeProvider>
     </PluginGate>
-  </React.StrictMode>,
+  </React.StrictMode>
 );

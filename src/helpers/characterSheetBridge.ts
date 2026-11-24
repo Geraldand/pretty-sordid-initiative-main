@@ -1,0 +1,357 @@
+import OBR, { Item } from "@owlbear-rodeo/sdk";
+import { getPluginId } from "./getPluginId";
+import { TokenStatus } from "../components/InitiativeItem";
+
+const SHEET_META_ID = "com.yourname.character-sheet-extension/metadata";
+const SHEET_SPELLS_ID = "com.yourname.character-sheet-extension/spells";
+const SHEET_ACTIONS_ID = "com.yourname.character-sheet-extension/actions";
+
+export interface TurnEconomyState {
+  action: boolean;
+  bonus: boolean;
+  reaction: boolean;
+  movement: boolean;
+  readyNote?: string;
+}
+
+export const DEFAULT_TURN_ECONOMY: TurnEconomyState = {
+  action: true,
+  bonus: true,
+  reaction: true,
+  movement: true,
+  readyNote: "",
+};
+
+export interface CharacterSheetSnapshot {
+  hasSheet: boolean;
+  hp: number;
+  maxHp: number;
+  tempHp: number;
+  ac: number;
+  level: number;
+  profBonus: number;
+  exhaustion: number;
+  heroicInspiration: boolean;
+  sheetCategory: string;
+  sheetPermission: "edit" | "readonly" | "name_only" | "hidden";
+  deathSaves: { successes: number; failures: number };
+  conditionImmunities: string[];
+  activeFormName: string | null;
+  activeSpellBuffs: string[];
+  concentratingSpell: { id: string; name: string; castLevel?: number } | null;
+  initiativeBonus: number;
+  conSaveBonus: number;
+  passivePerception: number;
+  skillBonuses: Record<string, number>;
+  saveBonuses: Record<string, number>;
+}
+
+function getAbilityMod(score: number): number {
+  return Math.floor(((Number(score) || 10) - 10) / 2);
+}
+
+function getProfBonus(level: number): number {
+  const safeLvl = Math.max(1, Number(level) || 1);
+  return Math.ceil(safeLvl / 4) + 1;
+}
+
+function readSheetArray(metadata: Record<string, any>, baseKey: string): any[] {
+  const rawArr = Array.isArray(metadata[baseKey]) ? (metadata[baseKey] as any[]) : [];
+  const seen = new Set<string>();
+  const merged: any[] = [];
+  for (const entry of rawArr) {
+    if (!entry || !entry.id || seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    const flat = metadata[`${baseKey}_${entry.id}`];
+    merged.push(flat ? { ...entry, ...flat } : entry);
+  }
+  return merged;
+}
+
+export function getFuzzyHealthStatus(hp: number, maxHp: number): { label: string; color: string } {
+  if (maxHp <= 0) return { label: "狀態未知", color: "#9ca3af" };
+  const ratio = hp / maxHp;
+  if (ratio >= 1) return { label: "毫髮無傷", color: "#34d399" };
+  if (ratio >= 0.75) return { label: "輕微擦傷", color: "#a3e635" };
+  if (ratio >= 0.5) return { label: "受傷流血", color: "#facc15" };
+  if (ratio >= 0.25) return { label: "傷痕累累", color: "#fb923c" };
+  if (ratio > 0) return { label: "垂死邊緣", color: "#f87171" };
+  return { label: "失去意識", color: "#94a3b8" };
+}
+
+export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
+  const metadata = (item.metadata || {}) as Record<string, any>;
+  const rawMeta = (metadata[SHEET_META_ID] as Record<string, any>) || null;
+
+  if (!rawMeta) {
+    return {
+      hasSheet: false,
+      hp: 0,
+      maxHp: 0,
+      tempHp: 0,
+      ac: 10,
+      level: 1,
+      profBonus: 2,
+      exhaustion: 0,
+      heroicInspiration: false,
+      sheetCategory: "uncategorized",
+      sheetPermission: "edit",
+      deathSaves: { successes: 0, failures: 0 },
+      conditionImmunities: [],
+      activeFormName: null,
+      activeSpellBuffs: [],
+      concentratingSpell: null,
+      initiativeBonus: 0,
+      conSaveBonus: 0,
+      passivePerception: 10,
+      skillBonuses: { perception: 0, stealth: 0, investigation: 0, insight: 0, athletics: 0, acrobatics: 0 },
+      saveBonuses: { str: 0, dex: 0, con: 0, int: 0, wis: 0, cha: 0 },
+    };
+  }
+
+  const abilities = rawMeta.abilities || { str: 10, dex: 10, con: 10, int: 10, wis: 10, cha: 10 };
+  const saves = rawMeta.saves || {};
+  const skills = rawMeta.skills || {};
+  const traits = rawMeta.characterTraits || {};
+  const level = Number(rawMeta.level) || 1;
+  const profBonus = getProfBonus(level);
+  const exhaustion = Math.max(0, Math.min(6, Number(rawMeta.exhaustion) || 0));
+  const exhaustionPenalty = exhaustion * 2;
+
+  const hp = Number(rawMeta.health ?? rawMeta["hit points"] ?? 0);
+  const maxHp = Number(rawMeta.maxHealth ?? rawMeta["max hit points"] ?? 0);
+  const tempHp = Number(rawMeta.tempHealth ?? rawMeta["temporary hit points"] ?? 0);
+  const ac = Number(rawMeta.armorClass ?? rawMeta["armor class"] ?? 10);
+  const heroicInspiration = Boolean(rawMeta.heroicInspiration);
+  const sheetCategory = String(rawMeta.sheetCategory || "uncategorized");
+  const sheetPermission = (rawMeta.sheetPermission || "edit") as CharacterSheetSnapshot["sheetPermission"];
+  const deathSaves = rawMeta.deathSaves || { successes: 0, failures: 0 };
+
+  const spells = readSheetArray(metadata, SHEET_SPELLS_ID);
+  const actions = readSheetArray(metadata, SHEET_ACTIONS_ID);
+
+  const conc = spells.find((s) => s.isConcentration && s.isConcentrating);
+  const concentratingSpell = conc
+    ? { id: conc.id, name: conc.name || "未命名法術", castLevel: conc.activeCastLevel }
+    : null;
+
+  const activeSpellBuffs = spells
+    .filter((s) => !s.isConcentration && s.isBuffActive && s.name)
+    .map((s) => String(s.name));
+
+  let activeFormName: string | null = null;
+  const formConditionImmunities: string[] = [];
+
+  for (const act of actions) {
+    if (act.hasFormSwitch && act.isFormActive) {
+      const configs =
+        Array.isArray(act.formConfigs) && act.formConfigs.length > 0
+          ? act.formConfigs
+          : act.formConfig
+          ? [act.formConfig]
+          : [];
+      const activeCfg = configs.find((c: any) => c.id === act.activeFormId) || configs[0];
+      activeFormName = activeCfg?.formName || act.name || "變身中";
+      if (Array.isArray(activeCfg?.conditionImmunities)) {
+        formConditionImmunities.push(...activeCfg.conditionImmunities);
+      }
+      break;
+    }
+  }
+
+  const conditionImmunities = Array.from(
+    new Set([
+      ...(Array.isArray(traits.conditionImmunities) ? traits.conditionImmunities : []),
+      ...formConditionImmunities,
+    ])
+  );
+
+  let initExtra = 0;
+  let allSavesExtra = 0;
+  let allSkillsExtra = 0;
+  const specificSaveExtra: Record<string, number> = { str: 0, dex: 0, con: 0, int: 0, wis: 0, cha: 0 };
+  const specificSkillExtra: Record<string, number> = {};
+
+  const applyBonuses = (bonuses: any[]) => {
+    for (const rule of bonuses) {
+      const val = Number(rule.value) || 0;
+      if (rule.target === "initiative") initExtra += val;
+      else if (rule.target === "all_saves") allSavesExtra += val;
+      else if (rule.target === "all_skills") allSkillsExtra += val;
+      else if (rule.target === "skill" && rule.skillKey) {
+        specificSkillExtra[rule.skillKey] = (specificSkillExtra[rule.skillKey] || 0) + val;
+      } else if (typeof rule.target === "string" && rule.target.endsWith("_save")) {
+        const ab = rule.target.replace("_save", "");
+        if (specificSaveExtra[ab] !== undefined) specificSaveExtra[ab] += val;
+      }
+    }
+  };
+
+  for (const act of actions) {
+    if (act.isPassiveActive !== false && Array.isArray(act.passiveBonuses)) {
+      applyBonuses(act.passiveBonuses);
+    }
+  }
+  for (const sp of spells) {
+    const active = sp.isConcentration ? Boolean(sp.isConcentrating) : Boolean(sp.isBuffActive);
+    if (active && Array.isArray(sp.passiveBonuses)) {
+      applyBonuses(sp.passiveBonuses);
+    }
+  }
+
+  const saveBonuses: Record<string, number> = {};
+  for (const ab of ["str", "dex", "con", "int", "wis", "cha"]) {
+    saveBonuses[ab] =
+      getAbilityMod(abilities[ab]) +
+      (saves[ab] ? profBonus : 0) +
+      allSavesExtra +
+      (specificSaveExtra[ab] || 0) -
+      exhaustionPenalty;
+  }
+
+  const skillAbilityMap: Record<string, string> = {
+    perception: "wis",
+    insight: "wis",
+    survival: "wis",
+    stealth: "dex",
+    acrobatics: "dex",
+    sleightOfHand: "dex",
+    investigation: "int",
+    arcana: "int",
+    history: "int",
+    nature: "int",
+    athletics: "str",
+    persuasion: "cha",
+    deception: "cha",
+    intimidation: "cha",
+  };
+
+  const skillBonuses: Record<string, number> = {};
+  for (const [sk, ab] of Object.entries(skillAbilityMap)) {
+    const profMult = Number(skills[sk]) || 0;
+    skillBonuses[sk] =
+      getAbilityMod(abilities[ab]) +
+      profMult * profBonus +
+      allSkillsExtra +
+      (specificSkillExtra[sk] || 0) -
+      exhaustionPenalty;
+  }
+
+  const initiativeBonus = getAbilityMod(abilities.dex) + initExtra - exhaustionPenalty;
+  const passivePerception = 10 + (skillBonuses.perception || 0);
+
+  return {
+    hasSheet: true,
+    hp,
+    maxHp,
+    tempHp,
+    ac,
+    level,
+    profBonus,
+    exhaustion,
+    heroicInspiration,
+    sheetCategory,
+    sheetPermission,
+    deathSaves,
+    conditionImmunities,
+    activeFormName,
+    activeSpellBuffs,
+    concentratingSpell,
+    initiativeBonus,
+    conSaveBonus: saveBonuses.con,
+    passivePerception,
+    skillBonuses,
+    saveBonuses,
+  };
+}
+
+export async function clearCharacterConcentration(tokenId: string): Promise<void> {
+  await OBR.scene.items.updateItems([tokenId], (items) => {
+    if (items.length === 0) return;
+    const item = items[0];
+    const meta = item.metadata as Record<string, any>;
+    const spells = readSheetArray(meta, SHEET_SPELLS_ID);
+    const stubs: Array<{ id: string }> = [];
+    for (const sp of spells) {
+      const updated = sp.isConcentrating ? { ...sp, isConcentrating: false } : sp;
+      if (updated.activeCastLevel !== undefined && !updated.isConcentrating && !updated.isBuffActive) {
+        delete updated.activeCastLevel;
+      }
+      meta[`${SHEET_SPELLS_ID}_${updated.id}`] = updated;
+      stubs.push({ id: updated.id });
+    }
+    meta[SHEET_SPELLS_ID] = stubs;
+  });
+}
+
+export async function updateCharacterDeathSaves(
+  tokenId: string,
+  deathSaves: { successes: number; failures: number }
+): Promise<void> {
+  await OBR.scene.items.updateItems([tokenId], (items) => {
+    if (items.length === 0) return;
+    const meta = (items[0].metadata[SHEET_META_ID] as Record<string, any>) || {};
+    meta.deathSaves = deathSaves;
+    items[0].metadata[SHEET_META_ID] = meta;
+  });
+}
+
+export async function updateCharacterExhaustion(tokenIds: string[], level: number): Promise<void> {
+  if (tokenIds.length === 0) return;
+  const clamped = Math.max(0, Math.min(6, Math.round(level)));
+  await OBR.scene.items.updateItems(tokenIds, (items) => {
+    for (const item of items) {
+      const meta = (item.metadata[SHEET_META_ID] as Record<string, any>) || {};
+      meta.exhaustion = clamped;
+      item.metadata[SHEET_META_ID] = meta;
+    }
+  });
+}
+
+// Decrement minute-based statuses across all scene tokens when world time advances
+export async function advanceTimeOnAllTokenStatuses(minutes: number): Promise<string[]> {
+  if (minutes <= 0) return [];
+  const initKey = getPluginId("metadata");
+  const allItems = await OBR.scene.items.getItems();
+  const affectedIds: string[] = [];
+  const expiredNotices: string[] = [];
+
+  for (const item of allItems) {
+    const meta = item.metadata[initKey] as { statuses?: TokenStatus[] } | undefined;
+    if (!meta || !Array.isArray(meta.statuses)) continue;
+    const hasMinuteStatus = meta.statuses.some((s) => s.unit === "minute" && s.duration > 0);
+    if (hasMinuteStatus) affectedIds.push(item.id);
+  }
+
+  if (affectedIds.length === 0) return [];
+
+  await OBR.scene.items.updateItems(affectedIds, (items) => {
+    for (const item of items) {
+      const meta = item.metadata[initKey] as { statuses?: TokenStatus[] } | undefined;
+      if (!meta || !Array.isArray(meta.statuses)) continue;
+      const actorName = (item as any).text?.plainText || item.name || "單位";
+      const kept: TokenStatus[] = [];
+
+      for (const st of meta.statuses) {
+        if (st.unit === "minute" && st.duration > 0) {
+          const nextDur = st.duration - minutes;
+          if (nextDur <= 0) {
+            expiredNotices.push(`${actorName} 的 ${st.name}`);
+          } else {
+            kept.push({ ...st, duration: nextDur });
+          }
+        } else {
+          kept.push(st);
+        }
+      }
+      meta.statuses = kept;
+    }
+  });
+
+  return expiredNotices;
+}
+
+export function rollD20WithBonus(bonus: number): { raw: number; total: number } {
+  const raw = Math.floor(Math.random() * 20) + 1;
+  return { raw, total: raw + bonus };
+}

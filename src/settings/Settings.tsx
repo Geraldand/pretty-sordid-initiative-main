@@ -1,80 +1,82 @@
-// src/settings/Settings.tsx
-import { Typography, Box, Stack, Avatar, Tooltip, Dialog, Checkbox as MuiCheckbox, IconButton, Button, Select, MenuItem, Tabs, Tab } from "@mui/material";
-import CloseIcon from "@mui/icons-material/Close";
-import UploadIcon from '@mui/icons-material/Upload';
-import DownloadIcon from '@mui/icons-material/Download';
-import StarRoundedIcon from '@mui/icons-material/StarRounded';
-import StarOutlineRoundedIcon from '@mui/icons-material/StarOutlineRounded';
-import ModeEditRoundedIcon from '@mui/icons-material/ModeEditRounded';
-import AddRoundedIcon from '@mui/icons-material/AddRounded';
-import ArrowBackRoundedIcon from '@mui/icons-material/ArrowBackRounded';
-import OBR, { Item, isImage } from "@owlbear-rodeo/sdk";
 import { useEffect, useState, useRef, useMemo } from "react";
+import { Typography, Box, Stack, Avatar, Checkbox, IconButton, Button, Chip } from "@mui/material";
+import CloseIcon from "@mui/icons-material/Close";
+import UploadIcon from "@mui/icons-material/Upload";
+import DownloadIcon from "@mui/icons-material/Download";
+import StarRoundedIcon from "@mui/icons-material/StarRounded";
+import StarOutlineRoundedIcon from "@mui/icons-material/StarOutlineRounded";
+import ModeEditRoundedIcon from "@mui/icons-material/ModeEditRounded";
+import AddRoundedIcon from "@mui/icons-material/AddRounded";
+import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
+import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
+import MyLocationRoundedIcon from "@mui/icons-material/MyLocationRounded";
+import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
+import OBR, { Item, isImage } from "@owlbear-rodeo/sdk";
 import { getPluginId } from "../helpers/getPluginId";
 import "../tailwind.css";
 import addThemeToBody from "../helpers/addThemeToBody";
-import { DEFAULT_STATUSES } from "../helpers/statusConfig";
-import { TokenStatus } from "../components/InitiativeItem";
+import {
+  DEFAULT_STATUSES,
+  STATUS_TONE_STYLES,
+  VECTOR_ICON_KEYS,
+  CustomStatusDef,
+  findStatusDef,
+} from "../helpers/statusConfig";
+import { StatusDurationUnit, StatusTone, TokenStatus, formatStatusDuration } from "../components/InitiativeItem";
+import { StatusIcon } from "../components/StatusIcon";
+import { FloatingHoverCard } from "../components/FloatingHoverCard";
+import {
+  extractCharacterSnapshot,
+  CharacterSheetSnapshot,
+  updateCharacterExhaustion,
+} from "../helpers/characterSheetBridge";
+import { panToItem } from "../helpers/findItem";
+import { playClickSound } from "../helpers/sound";
+import { STATUS_WORKSHOP_MODAL_ID } from "./SettingsButton";
 
 const CUSTOM_STATUSES_ID = "customStatuses";
 
-interface CustomStatusDef {
-  name: string;
-  iconUrl: string;
-  description?: string;
-  category?: string;
-}
-
-const InfinityIcon = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M12 12c-2-2.67-4-4-6-4a4 4 0 1 0 0 8c2 0 4-1.33 6-4Zm0 0c2 2.67 4 4 6 4a4 4 0 1 0 0-8c-2 0-4 1.33-6 4Z" />
-  </svg>
-);
+const PRESET_DURATIONS: Array<{ label: string; duration: number; unit: StatusDurationUnit }> = [
+  { label: "1 回", duration: 1, unit: "round" },
+  { label: "3 回", duration: 3, unit: "round" },
+  { label: "10 分", duration: 10, unit: "minute" },
+  { label: "1 時", duration: 60, unit: "minute" },
+  { label: "常駐", duration: -1, unit: "round" },
+];
 
 export default function Settings(): JSX.Element {
   const [initiativeTokens, setInitiativeTokens] = useState<Item[]>([]);
-  const [initiativeOrder, setInitiativeOrder] = useState<any>({});
+  const [initiativeOrder, setInitiativeOrder] = useState<Record<string, string>>({});
   const [selectedTokenIds, setSelectedTokenIds] = useState<string[]>([]);
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [isBatchMode, setIsBatchMode] = useState(false);
-  const [editingTokens, setEditingTokens] = useState<Item[]>([]);
-  const [editingStatuses, setEditingStatuses] = useState<TokenStatus[]>([]);
   const [customStatuses, setCustomStatuses] = useState<CustomStatusDef[]>([]);
-  const [activeTab, setActiveTab] = useState(0);
-  const [filterCategory, setFilterCategory] = useState("全部");
+  const [presetIdx, setPresetIdx] = useState<number>(0);
+  const [categoryFilter, setCategoryFilter] = useState<string>("全部");
+  const [showCustomManager, setShowCustomManager] = useState<boolean>(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // View switch state for single modal
-  const [viewState, setViewState] = useState<"main" | "create" | "edit">("main");
+  // Custom status editor drafts
   const [editingCustomName, setEditingCustomName] = useState<string | null>(null);
-  const [newStatusCategory, setNewStatusCategory] = useState("");
-  const [newStatusName, setNewStatusName] = useState("");
-  const [newStatusIconUrl, setNewStatusIconUrl] = useState("");
-  const [newStatusDesc, setNewStatusDesc] = useState("");
-  
-  // State for dynamic icons
-  const [iconOptions, setIconOptions] = useState<string[]>([]);
+  const [draftName, setDraftName] = useState("");
+  const [draftCategory, setDraftCategory] = useState("自訂");
+  const [draftTone, setDraftTone] = useState<StatusTone>("control");
+  const [draftIconKey, setDraftIconKey] = useState<string>("sparkle");
+  const [draftIconUrl, setDraftIconUrl] = useState<string>("");
+  const [draftDesc, setDraftDesc] = useState("");
+  const [initialApplied, setInitialApplied] = useState(false);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  addThemeToBody();
+  const importInputRef = useRef<HTMLInputElement>(null);
+  addThemeToBody("dark");
 
-  // Combine custom icon options and default status icons
-  const allAvailableIcons = useMemo(() => {
-    const defaults = DEFAULT_STATUSES.map(s => s.iconUrl).filter(Boolean) as string[];
-    return Array.from(new Set([...iconOptions, ...defaults]));
-  }, [iconOptions]);
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    window.setTimeout(() => setToastMsg((prev) => (prev === msg ? null : prev)), 1800);
+  };
 
   useEffect(() => {
-    // Fetch dynamic icons from public folder
-    fetch('/statuses/index.json')
-      .then(res => res.json())
-      .then(data => setIconOptions(data))
-      .catch(() => {
-        // Fallback options if fetch fails
-        setIconOptions([]);
-      });
-
-    const fetchTokens = async (items: Item[]) => {
-      const tokens = items.filter(i => isImage(i) && i.metadata[getPluginId("metadata")] !== undefined);
+    const fetchTokens = (items: Item[]) => {
+      const tokens = items.filter(
+        (i) => isImage(i) && i.metadata[getPluginId("metadata")] !== undefined
+      );
       setInitiativeTokens(tokens);
     };
 
@@ -83,24 +85,24 @@ export default function Settings(): JSX.Element {
 
     const loadRoomData = async () => {
       const meta = await OBR.room.getMetadata();
-      const custom = meta[getPluginId(CUSTOM_STATUSES_ID)] as CustomStatusDef[];
-      if (custom) setCustomStatuses(custom);
+      const custom = meta[getPluginId(CUSTOM_STATUSES_ID)] as CustomStatusDef[] | undefined;
+      if (Array.isArray(custom)) setCustomStatuses(custom);
     };
     loadRoomData();
 
     const unsubRoom = OBR.room.onMetadataChange((meta) => {
-      const custom = meta[getPluginId(CUSTOM_STATUSES_ID)] as CustomStatusDef[];
-      if (custom) setCustomStatuses(custom);
+      const custom = meta[getPluginId(CUSTOM_STATUSES_ID)] as CustomStatusDef[] | undefined;
+      if (Array.isArray(custom)) setCustomStatuses(custom);
     });
 
     const loadOrder = async () => {
       const meta = await OBR.scene.getMetadata();
-      setInitiativeOrder(meta[getPluginId("order")] || {});
+      setInitiativeOrder((meta[getPluginId("order")] as Record<string, string>) || {});
     };
     loadOrder();
 
     const unsubOrder = OBR.scene.onMetadataChange((meta) => {
-      setInitiativeOrder(meta[getPluginId("order")] || {});
+      setInitiativeOrder((meta[getPluginId("order")] as Record<string, string>) || {});
     });
 
     return () => {
@@ -111,504 +113,959 @@ export default function Settings(): JSX.Element {
   }, []);
 
   const sortedTokens = useMemo(() => {
-    const values = Object.values(initiativeOrder) as string[];
-    const newItems: Item[] = [];
-    for (let i = 0; i < values.length; i++) {
-      const item = initiativeTokens.find(t => t.id === values[i]);
-      if (item) newItems.push(item);
+    const values = Object.values(initiativeOrder);
+    const ordered: Item[] = [];
+    for (const id of values) {
+      const found = initiativeTokens.find((t) => t.id === id);
+      if (found) ordered.push(found);
     }
-    for (let i = 0; i < initiativeTokens.length; i++) {
-      if (!newItems.find(t => t.id === initiativeTokens[i].id)) {
-        newItems.push(initiativeTokens[i]);
-      }
+    for (const t of initiativeTokens) {
+      if (!ordered.some((o) => o.id === t.id)) ordered.push(t);
     }
-    return newItems;
+    return ordered;
   }, [initiativeTokens, initiativeOrder]);
 
-  const handleToggleSelect = (id: string) => {
-    setSelectedTokenIds(prev =>
-      prev.includes(id) ? prev.filter(t => t !== id) : [...prev, id]
+  // Number duplicate monster names automatically for instant battlefield identification
+  const displayNameMap = useMemo(() => {
+    const totalCounts: Record<string, number> = {};
+    for (const t of sortedTokens) {
+      const raw = (t as any).text?.plainText || t.name || "未命名";
+      totalCounts[raw] = (totalCounts[raw] || 0) + 1;
+    }
+    const seenCounts: Record<string, number> = {};
+    const result: Record<string, string> = {};
+    for (const t of sortedTokens) {
+      const raw = (t as any).text?.plainText || t.name || "未命名";
+      if (totalCounts[raw] > 1) {
+        seenCounts[raw] = (seenCounts[raw] || 0) + 1;
+        result[t.id] = `${raw} #${seenCounts[raw]}`;
+      } else {
+        result[t.id] = raw;
+      }
+    }
+    return result;
+  }, [sortedTokens]);
+
+  const sheetMap = useMemo(() => {
+    const map: Record<string, CharacterSheetSnapshot> = {};
+    for (const t of sortedTokens) {
+      map[t.id] = extractCharacterSnapshot(t);
+    }
+    return map;
+  }, [sortedTokens]);
+
+  const syncFromMapSelection = async (silent = false) => {
+    const sel = await OBR.player.getSelection();
+    if (!sel || sel.length === 0) {
+      if (!silent) showToast("地圖上目前未框選任何單位");
+      return false;
+    }
+    const validIds = sel.filter((id) => sortedTokens.some((t) => t.id === id));
+    if (validIds.length === 0) {
+      if (!silent) showToast("框選的棋子尚未加入先攻清單");
+      return false;
+    }
+    setSelectedTokenIds(validIds);
+    if (!silent) showToast(`已同步地圖選取 ${validIds.length} 個單位`);
+    return true;
+  };
+
+  // Auto-select query token, or sync map selection, or fall back to first token
+  useEffect(() => {
+    if (initialApplied || sortedTokens.length === 0) return;
+    const initSelect = async () => {
+      const params = new URLSearchParams(window.location.search);
+      const targetId = params.get("tokenId");
+      if (targetId && sortedTokens.some((t) => t.id === targetId)) {
+        setSelectedTokenIds([targetId]);
+      } else {
+        const synced = await syncFromMapSelection(true);
+        if (!synced && sortedTokens[0]) {
+          setSelectedTokenIds([sortedTokens[0].id]);
+        }
+      }
+      setInitialApplied(true);
+    };
+    initSelect();
+  }, [sortedTokens, initialApplied]);
+
+  const selectedTokens = useMemo(
+    () => sortedTokens.filter((t) => selectedTokenIds.includes(t.id)),
+    [sortedTokens, selectedTokenIds]
+  );
+
+  // Aggregate statuses currently present on the selected tokens
+  const activeStatusesOnSelected = useMemo(() => {
+    if (selectedTokens.length === 0) return [];
+    const byName = new Map<string, TokenStatus>();
+    for (const t of selectedTokens) {
+      const meta = t.metadata[getPluginId("metadata")] as any;
+      const list: TokenStatus[] = Array.isArray(meta?.statuses)
+        ? meta.statuses.filter((s: TokenStatus) => s.duration !== 0)
+        : [];
+      for (const st of list) {
+        if (!byName.has(st.name)) byName.set(st.name, st);
+      }
+    }
+    return Array.from(byName.values());
+  }, [selectedTokens]);
+
+  const handleSelectSingleAndLocate = (tokenId: string) => {
+    playClickSound();
+    setSelectedTokenIds([tokenId]);
+    panToItem(tokenId).catch(() => {});
+    OBR.player.select([tokenId]).catch(() => {});
+  };
+
+  const handleToggleTargetCheckbox = (tokenId: string) => {
+    playClickSound();
+    setSelectedTokenIds((prev) =>
+      prev.includes(tokenId) ? prev.filter((x) => x !== tokenId) : [...prev, tokenId]
     );
   };
 
-  const handleOpenModal = (tokensToEdit: Item[]) => {
-    setEditingTokens(tokensToEdit);
-    if (tokensToEdit.length === 1) {
-      const meta = tokensToEdit[0].metadata[getPluginId("metadata")] as any;
-      setEditingStatuses(meta?.statuses ? [...meta.statuses] : []);
-    } else {
-      setEditingStatuses([]);
+  // SCHEME A: One-click instant apply or remove on all selected targets
+  const handleInstantToggleStatus = async (def: {
+    name: string;
+    iconKey?: string;
+    iconUrl?: string;
+    tone?: StatusTone;
+    description?: string;
+  }) => {
+    if (selectedTokenIds.length === 0) {
+      showToast("請先由左側選取目標單位");
+      return;
     }
-    setViewState("main");
-    setIsModalOpen(true);
+    playClickSound();
+    const preset = PRESET_DURATIONS[presetIdx] || PRESET_DURATIONS[0];
+    const allHaveIt = selectedTokens.every((t) => {
+      const meta = t.metadata[getPluginId("metadata")] as any;
+      return Array.isArray(meta?.statuses) && meta.statuses.some((s: TokenStatus) => s.name === def.name && s.duration !== 0);
+    });
+
+    await OBR.scene.items.updateItems(selectedTokenIds, (items) => {
+      for (const item of items) {
+        const meta = item.metadata[getPluginId("metadata")] as any;
+        if (!meta) continue;
+        const cur: TokenStatus[] = Array.isArray(meta.statuses)
+          ? meta.statuses.filter((s: TokenStatus) => s.duration !== 0)
+          : [];
+        if (allHaveIt) {
+          meta.statuses = cur.filter((s) => s.name !== def.name);
+        } else {
+          const entry: TokenStatus = {
+            name: def.name,
+            duration: preset.duration,
+            unit: preset.unit,
+            iconKey: def.iconKey,
+            iconUrl: def.iconUrl,
+            tone: def.tone || "control",
+            description: def.description,
+            isConcentration: def.name === "專注",
+          };
+          const idx = cur.findIndex((s) => s.name === def.name);
+          if (idx !== -1) cur[idx] = entry;
+          else cur.push(entry);
+          meta.statuses = cur;
+        }
+      }
+    });
   };
 
-  const openCreateModal = () => {
-    setEditingCustomName(null);
-    setNewStatusName("");
-    setNewStatusIconUrl(allAvailableIcons[0] || "");
-    setNewStatusDesc("");
-    setNewStatusCategory("");
-    setViewState("create");
+  // Mutate an existing status across all selected targets immediately
+  const mutateActiveStatus = async (
+    statusName: string,
+    updater: (s: TokenStatus) => TokenStatus | null
+  ) => {
+    if (selectedTokenIds.length === 0) return;
+    playClickSound();
+    await OBR.scene.items.updateItems(selectedTokenIds, (items) => {
+      for (const item of items) {
+        const meta = item.metadata[getPluginId("metadata")] as any;
+        if (!meta || !Array.isArray(meta.statuses)) continue;
+        const next: TokenStatus[] = [];
+        for (const st of meta.statuses as TokenStatus[]) {
+          if (st.name !== statusName) {
+            next.push(st);
+            continue;
+          }
+          const updated = updater(st);
+          if (updated) next.push(updated);
+        }
+        meta.statuses = next;
+      }
+    });
   };
 
-  const openEditModal = (status: CustomStatusDef) => {
-    setEditingCustomName(status.name);
-    setNewStatusName(status.name);
-    setNewStatusIconUrl(status.iconUrl);
-    setNewStatusDesc(status.description || "");
-    setNewStatusCategory(status.category || "");
-    setViewState("edit");
+  const handleClearSelectedStatuses = async () => {
+    if (selectedTokenIds.length === 0) return;
+    playClickSound();
+    await OBR.scene.items.updateItems(selectedTokenIds, (items) => {
+      for (const item of items) {
+        const meta = item.metadata[getPluginId("metadata")] as any;
+        if (meta) meta.statuses = [];
+      }
+    });
+    showToast("已清空所選單位狀態");
   };
 
   const handleSaveCustomStatus = async () => {
-    const trimmedName = newStatusName.trim();
-    if (!trimmedName || !newStatusIconUrl) return;
+    const trimmed = draftName.trim();
+    if (!trimmed) return;
+    playClickSound();
 
-    if (editingCustomName !== trimmedName) {
-      if (customStatuses.some(s => s.name === trimmedName) || DEFAULT_STATUSES.some(s => s.name === trimmedName)) return;
+    if (
+      editingCustomName !== trimmed &&
+      (DEFAULT_STATUSES.some((s) => s.name === trimmed) ||
+        customStatuses.some((c) => c.name === trimmed))
+    ) {
+      showToast("狀態名稱重複");
+      return;
     }
 
-    let updated = [...customStatuses];
-    if (editingCustomName) {
-      updated = updated.map(s => s.name === editingCustomName
-        ? { name: trimmedName, iconUrl: newStatusIconUrl, description: newStatusDesc.trim(), category: newStatusCategory.trim() || "未分類" }
-        : s
-      );
+    const entry: CustomStatusDef = {
+      name: trimmed,
+      category: draftCategory.trim() || "自訂",
+      tone: draftTone,
+      iconKey: draftIconUrl ? undefined : draftIconKey,
+      iconUrl: draftIconUrl || undefined,
+      description: draftDesc.trim(),
+    };
 
-      if (editingCustomName !== trimmedName) {
-        setEditingStatuses(prev => prev.map(s => s.name === editingCustomName ? { ...s, name: trimmedName } : s));
-      }
-    } else {
-      updated.push({ name: trimmedName, iconUrl: newStatusIconUrl, description: newStatusDesc.trim(), category: newStatusCategory.trim() || "未分類" });
-    }
+    const nextList = editingCustomName
+      ? customStatuses.map((c) => (c.name === editingCustomName ? entry : c))
+      : [...customStatuses, entry];
 
-    setCustomStatuses(updated);
-    await OBR.room.setMetadata({ [getPluginId(CUSTOM_STATUSES_ID)]: updated });
-    setViewState("main");
+    setCustomStatuses(nextList);
+    await OBR.room.setMetadata({ [getPluginId(CUSTOM_STATUSES_ID)]: nextList });
+    setEditingCustomName(null);
+    setDraftName("");
+    setDraftDesc("");
+    setDraftIconUrl("");
+    showToast("已儲存自訂狀態");
   };
 
-  const handleDeleteCustomStatus = async (statusName: string) => {
-    const updated = customStatuses.filter(s => s.name !== statusName);
-    setCustomStatuses(updated);
-    await OBR.room.setMetadata({ [getPluginId(CUSTOM_STATUSES_ID)]: updated });
-    setEditingStatuses(prev => prev.filter(s => s.name !== statusName));
-    setViewState("main");
+  const handleDeleteCustomStatus = async (name: string) => {
+    playClickSound();
+    const nextList = customStatuses.filter((c) => c.name !== name);
+    setCustomStatuses(nextList);
+    await OBR.room.setMetadata({ [getPluginId(CUSTOM_STATUSES_ID)]: nextList });
+    showToast(`已刪除自訂狀態：${name}`);
   };
 
-  const handleExportCustomStatuses = () => {
+  const handleIconUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      if (ev.target?.result) setDraftIconUrl(ev.target.result as string);
+    };
+    reader.readAsDataURL(file);
+    e.target.value = "";
+  };
+
+  const handleExportCustom = () => {
+    playClickSound();
     const blob = new Blob([JSON.stringify(customStatuses, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "custom_statuses.json";
+    a.download = "battlefield_custom_statuses.json";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
   };
 
-  const handleImportCustomStatuses = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImportCustom = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = async (event) => {
+    reader.onload = async (ev) => {
       try {
-        const json = JSON.parse(event.target?.result as string);
-        if (Array.isArray(json)) {
-          setCustomStatuses(json);
-          await OBR.room.setMetadata({ [getPluginId(CUSTOM_STATUSES_ID)]: json });
-        }
-      } catch (err) {
-        console.error("Failed to parse custom statuses JSON.");
+        const parsed = JSON.parse(ev.target?.result as string);
+        if (!Array.isArray(parsed)) return;
+        setCustomStatuses(parsed);
+        await OBR.room.setMetadata({ [getPluginId(CUSTOM_STATUSES_ID)]: parsed });
+        showToast(`已匯入 ${parsed.length} 項自訂狀態`);
+      } catch {
+        showToast("JSON 格式無效");
       }
     };
     reader.readAsText(file);
     e.target.value = "";
   };
 
-  // Convert uploaded image to base64
-  const handleIconUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      if (event.target?.result) {
-        setNewStatusIconUrl(event.target.result as string);
-      }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = "";
-  };
+  const singleSheet = selectedTokenIds.length === 1 ? sheetMap[selectedTokenIds[0]] : null;
 
-  const handleToggleEditingStatus = (statusName: string, iconUrl?: string) => {
-    setEditingStatuses(prev => {
-      const exists = prev.find(s => s.name === statusName);
-      if (exists) return prev.filter(s => s.name !== statusName);
-      return [...prev, { name: statusName, duration: 1, iconUrl }];
-    });
-  };
+  const combinedStatuses = useMemo(
+    () => [
+      ...DEFAULT_STATUSES.map((s) => ({ ...s, isCustom: false })),
+      ...customStatuses.map((c) => ({
+        name: c.name,
+        conditionId: undefined,
+        tone: (c.tone || "control") as StatusTone,
+        iconKey: c.iconKey,
+        iconUrl: c.iconUrl,
+        category: c.category || "自訂",
+        description: c.description || "",
+        isCustom: true,
+      })),
+    ],
+    [customStatuses]
+  );
 
-  const handleUpdateDuration = (statusName: string, updates: Partial<TokenStatus>) => {
-    setEditingStatuses(prev => prev.map(s => s.name === statusName ? { ...s, ...updates } : s));
-  };
+  const categories = useMemo(
+    () => [
+      "全部",
+      "增益",
+      "控場",
+      "減益",
+      "致命",
+      ...Array.from(new Set(customStatuses.map((c) => c.category || "自訂"))),
+    ],
+    [customStatuses]
+  );
 
-  const handleDurationBlur = (statusName: string, currentValStr: string) => {
-    const val = parseInt(currentValStr, 10);
-    if (isNaN(val) || val < 1) {
-      handleUpdateDuration(statusName, { duration: 1 });
-    } else {
-      handleUpdateDuration(statusName, { duration: val });
-    }
-  };
-
-  const handleSaveModal = async () => {
-    const ids = editingTokens.map(t => t.id);
-    await OBR.scene.items.updateItems(ids, (items) => {
-      for (const item of items) {
-        const meta = item.metadata[getPluginId("metadata")] as any;
-        if (meta) meta.statuses = editingStatuses;
-      }
-    });
-    setIsModalOpen(false);
-    setIsBatchMode(false);
-    setSelectedTokenIds([]);
-  };
-
-  const allStatusesToRender = [
-    ...DEFAULT_STATUSES.map(s => ({ ...s, description: s.description || "", category: "預設" })),
-    ...customStatuses.map(s => ({ ...s, description: s.description || "", category: s.category || "未分類" }))
-  ];
-  const allCategories = ["全部", "預設", ...Array.from(new Set(customStatuses.map(s => s.category || "未分類")))];
+  const filteredStatuses = combinedStatuses.filter(
+    (s) => categoryFilter === "全部" || s.category === categoryFilter
+  );
 
   return (
-    <div className="h-full w-full py-2 pr-0.5 text-black/[0.87] dark:text-white bg-[#2a2d40]">
-      <div className="h-full overflow-y-auto p-4 pt-2">
-        <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 3 }}>
-          <Stack direction="row" alignItems="center" spacing={1}>
-            <Typography variant="h6" sx={{ fontWeight: 'bold', color: 'text.secondary', mr: 1 }}>批次管理</Typography>
-            <input type="file" accept=".json" ref={fileInputRef} style={{ display: 'none' }} onChange={handleImportCustomStatuses} />
-            <IconButton onClick={() => fileInputRef.current?.click()} size="small" sx={{ color: 'rgba(255,255,255,0.5)', '&:hover': { color: 'white' } }} title="匯入狀態">
-              <UploadIcon fontSize="small" />
-            </IconButton>
-            <IconButton onClick={handleExportCustomStatuses} size="small" sx={{ color: 'rgba(255,255,255,0.5)', '&:hover': { color: 'white' } }} title="匯出狀態">
-              <DownloadIcon fontSize="small" />
-            </IconButton>
-          </Stack>
-          
-          {isBatchMode ? (
-            <Stack direction="row" spacing={1}>
-              <Button onClick={() => { setIsBatchMode(false); setSelectedTokenIds([]); }} sx={{ color: 'rgba(255,255,255,0.5)', minWidth: 0, px: 2 }}>
-                取消
-              </Button>
-              <Button
-                onClick={() => handleOpenModal(initiativeTokens.filter(t => selectedTokenIds.includes(t.id)))}
-                disabled={selectedTokenIds.length === 0}
-                sx={{ bgcolor: '#bb99ff', color: '#0f172a', fontWeight: 'bold', borderRadius: 4, px: 2, '&:hover': { bgcolor: '#a37af7' }, '&:disabled': { bgcolor: 'rgba(255,255,255,0.1)', color: 'rgba(255,255,255,0.3)' } }}
-              >
-                編輯 ({selectedTokenIds.length})
-              </Button>
-            </Stack>
-          ) : (
-            <Button
-              onClick={() => setIsBatchMode(true)}
-              sx={{ bgcolor: 'rgba(255,255,255,0.1)', color: 'white', fontWeight: 'bold', borderRadius: 4, px: 2, '&:hover': { bgcolor: 'rgba(255,255,255,0.2)' } }}
-            >
-              選取
-            </Button>
-          )}
+    <Box
+      sx={{
+        width: "100vw",
+        height: "100vh",
+        display: "flex",
+        flexDirection: "column",
+        bgcolor: "#1e2235",
+        color: "#f8fafc",
+        overflow: "hidden",
+      }}
+    >
+      {toastMsg && (
+        <Box
+          sx={{
+            position: "fixed",
+            top: 12,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 400,
+            px: 2.5,
+            py: 0.75,
+            borderRadius: 99,
+            bgcolor: "#e2e8f0",
+            color: "#0f172a",
+            fontSize: 12,
+            fontWeight: "bold",
+            boxShadow: 6,
+          }}
+        >
+          {toastMsg}
+        </Box>
+      )}
+
+      {/* Top header */}
+      <Stack
+        direction="row"
+        alignItems="center"
+        justifyContent="space-between"
+        sx={{
+          px: 2.25,
+          py: 1.4,
+          bgcolor: "#25293e",
+          borderBottom: "1px solid rgba(255,255,255,0.08)",
+          flexShrink: 0,
+        }}
+      >
+        <Stack direction="row" alignItems="center" spacing={1.25}>
+          <Typography sx={{ fontSize: 15, fontWeight: 900 }}>戰場狀態工坊</Typography>
+          <Chip
+            size="small"
+            label={`已選 ${selectedTokenIds.length}`}
+            sx={{ height: 22, bgcolor: "rgba(187,153,255,0.2)", color: "#bb99ff", fontWeight: "bold", fontSize: 11 }}
+          />
         </Stack>
 
-        {sortedTokens.length === 0 ? (
-          <Typography variant="body2" color="text.secondary" align="center" sx={{ mt: 4 }}>尚未加入 Token</Typography>
-        ) : (
-          <Stack spacing={1.5}>
-            {sortedTokens.map((token, index) => {
-              const tokenName = (token as any).text?.plainText || token.name;
-              const meta = token.metadata[getPluginId("metadata")] as any;
-              const activeStatuses = (meta?.statuses || []).filter((s: TokenStatus) => s.duration !== 0);
-              const hasConcentration = activeStatuses.some((s: TokenStatus) => s.isConcentration);
+        <Stack direction="row" alignItems="center" spacing={0.75}>
+          <Button
+            size="small"
+            startIcon={<TuneRoundedIcon sx={{ fontSize: 14 }} />}
+            onClick={() => {
+              playClickSound();
+              setShowCustomManager((p) => !p);
+            }}
+            sx={{
+              borderRadius: 99,
+              px: 1.5,
+              fontSize: 11,
+              fontWeight: "bold",
+              bgcolor: showCustomManager ? "#bb99ff" : "rgba(255,255,255,0.08)",
+              color: showCustomManager ? "#0f172a" : "white",
+            }}
+          >
+            {showCustomManager ? "返回套用" : "自訂庫"}
+          </Button>
+          <input ref={importInputRef} type="file" accept=".json" style={{ display: "none" }} onChange={handleImportCustom} />
+          <FloatingHoverCard content="匯入自訂狀態" cardWidth={110}>
+            <IconButton size="small" onClick={() => importInputRef.current?.click()} sx={{ color: "rgba(255,255,255,0.65)" }}>
+              <UploadIcon fontSize="small" />
+            </IconButton>
+          </FloatingHoverCard>
+          <FloatingHoverCard content="匯出自訂狀態" cardWidth={110}>
+            <IconButton size="small" onClick={handleExportCustom} sx={{ color: "rgba(255,255,255,0.65)" }}>
+              <DownloadIcon fontSize="small" />
+            </IconButton>
+          </FloatingHoverCard>
+          <IconButton
+            size="small"
+            onClick={() => OBR.modal.close(STATUS_WORKSHOP_MODAL_ID)}
+            sx={{ bgcolor: "rgba(255,255,255,0.08)", color: "white", "&:hover": { bgcolor: "#ef4444" } }}
+          >
+            <CloseIcon fontSize="small" />
+          </IconButton>
+        </Stack>
+      </Stack>
 
-              return (
-                <Box key={token.id} sx={{ display: 'flex', alignItems: 'center', bgcolor: "rgba(255,255,255,0.05)", p: 1.5, borderRadius: 2 }}>
-                  {isBatchMode && (
-                    <MuiCheckbox
-                      checked={selectedTokenIds.includes(token.id)}
-                      onChange={() => handleToggleSelect(token.id)}
-                      sx={{ color: 'rgba(255,255,255,0.3)', '&.Mui-checked': { color: '#bb99ff' }, p: 0, mr: 1.5 }}
-                    />
-                  )}
-                  <Box
-                    onClick={() => {
-                      if (isBatchMode) {
-                        handleToggleSelect(token.id);
-                      } else {
-                        handleOpenModal([token]);
-                      }
-                    }}
-                    sx={{ display: 'flex', alignItems: 'center', flex: 1, cursor: 'pointer' }}
-                  >
-                    <Typography sx={{ width: 24, fontWeight: 'bold', color: 'rgba(255,255,255,0.5)', textAlign: 'center', mr: 1 }}>
-                      {index + 1}
-                    </Typography>
-                    <Avatar src={(token as any).image?.url} sx={{ width: 42, height: 42, mr: 2 }} />
-                    <Typography sx={{ flex: 1, fontWeight: 'bold', fontSize: '16px' }}>{tokenName}</Typography>
-                    
-                    {hasConcentration && (
-                      <Typography sx={{ color: '#fbbf24', fontSize: '12px', fontWeight: 'bold', mr: 1.5, display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                        <StarRoundedIcon sx={{ fontSize: 16 }} /> 專注
-                      </Typography>
-                    )}
-                    {activeStatuses.length > 0 && (
-                      <Box sx={{ bgcolor: '#90caf9', color: '#000', px: 1.5, py: 0.2, borderRadius: 4, fontWeight: 'bold', fontSize: '12px' }}>
-                        {activeStatuses.length}
-                      </Box>
-                    )}
-                  </Box>
-                </Box>
-              );
-            })}
+      {/* Dual-column body */}
+      <Box sx={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "235px minmax(0, 1fr)", overflow: "hidden" }}>
+        {/* Left: Smart token selector with map sync, auto numbering, and camera focus */}
+        <Box
+          sx={{
+            display: "flex",
+            flexDirection: "column",
+            borderRight: "1px solid rgba(255,255,255,0.08)",
+            bgcolor: "rgba(0,0,0,0.16)",
+            p: 1.4,
+            minHeight: 0,
+            overflow: "hidden",
+          }}
+        >
+          <Stack direction="row" spacing={0.6} mb={1.25}>
+            <Button
+              size="small"
+              fullWidth
+              startIcon={<MyLocationRoundedIcon sx={{ fontSize: 13 }} />}
+              onClick={() => {
+                playClickSound();
+                syncFromMapSelection(false);
+              }}
+              sx={{
+                borderRadius: 99,
+                fontSize: 11,
+                fontWeight: "bold",
+                bgcolor: "rgba(56,189,248,0.18)",
+                color: "#7dd3fc",
+                whiteSpace: "nowrap",
+              }}
+            >
+              地圖框選
+            </Button>
+            <Button
+              size="small"
+              onClick={() => {
+                playClickSound();
+                setSelectedTokenIds(
+                  selectedTokenIds.length === sortedTokens.length ? [] : sortedTokens.map((t) => t.id)
+                );
+              }}
+              sx={{
+                borderRadius: 99,
+                fontSize: 11,
+                fontWeight: "bold",
+                minWidth: 48,
+                bgcolor: "rgba(255,255,255,0.08)",
+                color: "white",
+              }}
+            >
+              {selectedTokenIds.length === sortedTokens.length ? "取消" : "全選"}
+            </Button>
           </Stack>
-        )}
-      </div>
 
-      <Dialog
-        open={isModalOpen}
-        onClose={() => { setIsModalOpen(false); setIsBatchMode(false); setSelectedTokenIds([]); setActiveTab(0); setViewState("main"); }}
-        // Set fixed dimensions and column layout
-        PaperProps={{ sx: { bgcolor: '#2a2d40', color: 'white', borderRadius: 4, width: '420px', height: '580px', backgroundImage: 'none', overflow: 'hidden', display: 'flex', flexDirection: 'column' } }}
-      >
-        {viewState === "main" ? (
-          <>
-            <Box sx={{ position: 'sticky', top: 0, zIndex: 50, bgcolor: '#2a2d40', px: 2.5, pt: 2.5, pb: 0, borderBottom: '1px solid rgba(255,255,255,0.1)' }}>
-              <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 2 }}>
-                <Typography variant="h6" sx={{ fontWeight: 'bold' }}>
-                  編輯狀態 {editingTokens.length > 1 ? `(${editingTokens.length} 個選取)` : ''}
-                </Typography>
-                <Stack direction="row" spacing={1}>
-                  <Button onClick={handleSaveModal} sx={{ bgcolor: '#bb99ff', color: '#0f172a', fontWeight: 'bold', px: 3, borderRadius: 2, '&:hover': { bgcolor: '#a37af7' } }}>
-                    儲存
-                  </Button>
-                  <IconButton onClick={() => { setIsModalOpen(false); setIsBatchMode(false); setSelectedTokenIds([]); setActiveTab(0); setViewState("main"); }} sx={{ color: 'rgba(255,255,255,0.5)' }}>
-                    <CloseIcon />
-                  </IconButton>
-                </Stack>
-              </Box>
-              {/* Added variant="fullWidth" to spread tabs evenly */}
-              <Tabs value={activeTab} onChange={(_, nv) => setActiveTab(nv)} textColor="inherit" variant="fullWidth" sx={{ minHeight: 40, '& .MuiTabs-indicator': { backgroundColor: '#bb99ff' } }}>
-                <Tab label="狀態庫" sx={{ minHeight: 40, fontWeight: 'bold', color: activeTab === 0 ? '#bb99ff' : 'rgba(255,255,255,0.6)', py: 1 }} />
-                <Tab label={`現有狀態 (${editingStatuses.length})`} sx={{ minHeight: 40, fontWeight: 'bold', color: activeTab === 1 ? '#bb99ff' : 'rgba(255,255,255,0.6)', py: 1 }} />
-              </Tabs>
-            </Box>
+          <Box sx={{ flex: 1, overflowY: "auto", pr: 0.4 }}>
+            {sortedTokens.length === 0 ? (
+              <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,0.4)", textAlign: "center", mt: 6 }}>
+                先攻清單無單位
+              </Typography>
+            ) : (
+              <Stack spacing={0.7}>
+                {sortedTokens.map((token) => {
+                  const isSelected = selectedTokenIds.includes(token.id);
+                  const meta = token.metadata[getPluginId("metadata")] as any;
+                  const activeCount = (meta?.statuses || []).filter((s: TokenStatus) => s.duration !== 0).length;
+                  const snap = sheetMap[token.id];
+                  const numberedName = displayNameMap[token.id] || "未命名";
 
-            {/* Changed from minHeight/maxHeight to flex: 1 to fill available space perfectly */}
-            <Box sx={{ p: 2.5, overflowY: 'auto', flex: 1 }}>
-              {activeTab === 0 && (
-                <Box>
-                  <Stack direction="row" spacing={1} sx={{ mb: 2 }}>
-                    <Select
-                      value={filterCategory}
-                      onChange={(e) => setFilterCategory(e.target.value)}
-                      displayEmpty
-                      MenuProps={{ PaperProps: { sx: { bgcolor: '#2a2d40', color: 'white', maxHeight: 250 } } }}
-                      sx={{ flex: 1, bgcolor: 'rgba(255,255,255,0.05)', color: 'white', '& .MuiSelect-icon': { color: 'white' }, borderRadius: 2, height: 36 }}
+                  return (
+                    <Box
+                      key={token.id}
+                      onClick={() => handleSelectSingleAndLocate(token.id)}
+                      sx={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 0.9,
+                        p: 0.9,
+                        borderRadius: 2.5,
+                        cursor: "pointer",
+                        bgcolor: isSelected ? "rgba(187,153,255,0.18)" : "rgba(255,255,255,0.04)",
+                        border: isSelected ? "1px solid #bb99ff" : "1px solid transparent",
+                      }}
                     >
-                      {allCategories.map(c => (
-                        <MenuItem value={c} key={c}>{c}</MenuItem>
-                      ))}
-                    </Select>
+                      <Checkbox
+                        size="small"
+                        checked={isSelected}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => handleToggleTargetCheckbox(token.id)}
+                        sx={{ p: 0.2, color: "rgba(255,255,255,0.35)", "&.Mui-checked": { color: "#bb99ff" } }}
+                      />
+                      <Avatar src={(token as any).image?.url} sx={{ width: 28, height: 28 }} />
+                      <Box sx={{ minWidth: 0, flex: 1 }}>
+                        <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "white" }} noWrap>
+                          {numberedName}
+                        </Typography>
+                        <Stack direction="row" spacing={0.6} alignItems="center">
+                          <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: "#94a3b8" }}>
+                            先{meta?.count || 0}
+                          </Typography>
+                          {snap?.hasSheet && snap.maxHp > 0 && (
+                            <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: "#34d399" }}>
+                              HP {snap.hp}/{snap.maxHp}
+                            </Typography>
+                          )}
+                          {activeCount > 0 && (
+                            <Typography sx={{ fontSize: 10, color: "#93c5fd", fontWeight: "bold" }}>
+                              {activeCount}態
+                            </Typography>
+                          )}
+                        </Stack>
+                      </Box>
+                    </Box>
+                  );
+                })}
+              </Stack>
+            )}
+          </Box>
+        </Box>
+
+        {/* Right: Single-page instant-apply combat workshop OR custom status manager */}
+        {showCustomManager ? (
+          <Box sx={{ p: 2, overflowY: "auto", minWidth: 0 }}>
+            <Stack spacing={1.5}>
+              <Box sx={{ p: 1.5, borderRadius: 3, bgcolor: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)" }}>
+                <Stack spacing={1.2}>
+                  <Stack direction="row" spacing={1}>
+                    <input
+                      type="text"
+                      value={draftName}
+                      onChange={(e) => setDraftName(e.target.value)}
+                      placeholder="自訂狀態名稱"
+                      className="flex-1 min-w-0 rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs font-bold text-white outline-none focus:border-[#bb99ff]"
+                    />
+                    <input
+                      type="text"
+                      value={draftCategory}
+                      onChange={(e) => setDraftCategory(e.target.value)}
+                      placeholder="分類"
+                      className="w-24 rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs font-bold text-white outline-none focus:border-[#bb99ff]"
+                    />
+                  </Stack>
+
+                  <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+                    {(["buff", "control", "debuff", "lethal"] as StatusTone[]).map((t) => {
+                      const st = STATUS_TONE_STYLES[t];
+                      const active = draftTone === t;
+                      return (
+                        <Chip
+                          key={t}
+                          size="small"
+                          label={st.label}
+                          onClick={() => {
+                            playClickSound();
+                            setDraftTone(t);
+                          }}
+                          sx={{
+                            fontSize: 11,
+                            fontWeight: "bold",
+                            bgcolor: active ? st.bg : "rgba(255,255,255,0.05)",
+                            color: active ? st.color : "rgba(255,255,255,0.55)",
+                            border: active ? `1px solid ${st.border}` : "1px solid transparent",
+                          }}
+                        />
+                      );
+                    })}
                     <Button
-                      onClick={openCreateModal}
-                      sx={{ bgcolor: 'rgba(255,255,255,0.1)', color: 'white', borderRadius: 2, height: 36, px: 2, '&:hover': { bgcolor: 'rgba(255,255,255,0.2)' } }}
-                      startIcon={<AddRoundedIcon />}
+                      component="label"
+                      size="small"
+                      sx={{ ml: "auto", borderRadius: 99, fontSize: 11, fontWeight: "bold", bgcolor: "rgba(255,255,255,0.1)", color: "white", px: 1.5 }}
                     >
-                      新增
+                      {draftIconUrl ? "已選圖片" : "上傳圖片"}
+                      <input type="file" accept="image/*" hidden onChange={handleIconUpload} />
                     </Button>
                   </Stack>
-                  <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 1.5 }}>
-                    {allStatusesToRender.filter(s => filterCategory === "全部" || s.category === filterCategory).map(statusDef => {
-                      const isActive = editingStatuses.some(s => s.name === statusDef.name);
-                      const isCustom = !DEFAULT_STATUSES.some(s => s.name === statusDef.name);
 
+                  <Box sx={{ display: "grid", gridTemplateColumns: "repeat(8, 1fr)", gap: 0.75 }}>
+                    {VECTOR_ICON_KEYS.map((key) => {
+                      const selected = !draftIconUrl && draftIconKey === key;
                       return (
-                        <Box key={`grid-${statusDef.name}`} sx={{ position: 'relative' }}>
-                          <Tooltip title={`${statusDef.name} ${statusDef.category ? `[${statusDef.category}]` : ''}`}>
-                            <Box
-                              onClick={() => handleToggleEditingStatus(statusDef.name, statusDef.iconUrl)}
-                              sx={{
-                                aspectRatio: '1', display: 'flex', alignItems: 'center', justifyContent: 'center',
-                                bgcolor: isActive ? 'rgba(187, 153, 255, 0.2)' : 'rgba(255,255,255,0.05)',
-                                borderRadius: 2, cursor: 'pointer', transition: '0.2s',
-                                border: isActive ? '1px solid rgba(187, 153, 255, 0.5)' : '1px solid transparent',
-                                '&:hover': { bgcolor: isActive ? 'rgba(187, 153, 255, 0.3)' : 'rgba(255,255,255,0.1)' }
-                              }}
-                            >
-                              {statusDef.iconUrl ? (
-                                <img src={statusDef.iconUrl} alt={statusDef.name} style={{ width: 48, height: 48, opacity: isActive ? 1 : 0.4, objectFit: 'cover', borderRadius: '50%' }} />
-                              ) : (
-                                <Typography sx={{ fontSize: '10px', fontWeight: 'bold', color: isActive ? '#fff' : 'rgba(255,255,255,0.5)' }}>無圖示</Typography>
-                              )}
-                            </Box>
-                          </Tooltip>
-                          {isCustom && (
-                            <Box
-                              onClick={(e) => { e.stopPropagation(); openEditModal(statusDef); }}
-                              sx={{ position: 'absolute', top: -6, right: -6, bgcolor: '#475569', borderRadius: '50%', width: 20, height: 20, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 10, border: '2px solid #2a2d40', '&:hover': { bgcolor: '#64748b' } }}
-                            >
-                              <ModeEditRoundedIcon sx={{ fontSize: 12, color: 'white' }} />
-                            </Box>
-                          )}
+                        <Box
+                          key={key}
+                          onClick={() => {
+                            playClickSound();
+                            setDraftIconUrl("");
+                            setDraftIconKey(key);
+                          }}
+                          sx={{
+                            aspectRatio: "1",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            borderRadius: 1.5,
+                            cursor: "pointer",
+                            bgcolor: selected ? "rgba(187,153,255,0.22)" : "rgba(0,0,0,0.25)",
+                            border: selected ? "1px solid #bb99ff" : "1px solid transparent",
+                          }}
+                        >
+                          <StatusIcon iconKey={key} tone={draftTone} size={16} />
                         </Box>
                       );
                     })}
                   </Box>
-                </Box>
-              )}
-              {activeTab === 1 && (
-                <Box>
-                  {editingStatuses.length === 0 ? (
-                    <Typography sx={{ fontSize: '13px', color: 'rgba(255,255,255,0.3)', textAlign: 'center', py: 4 }}>尚無狀態</Typography>
-                  ) : (
-                    <Stack spacing={1.5}>
-                      {editingStatuses.map(status => (
-                        <Box key={`active-${status.name}`} sx={{ bgcolor: "rgba(255,255,255,0.05)", p: 1.5, borderRadius: 2 }}>
-                          <Stack direction="row" alignItems="center" justifyContent="space-between">
-                            <Stack direction="row" alignItems="center" spacing={1.5}>
-                              {status.iconUrl ? (
-                                <img src={status.iconUrl} alt={status.name} style={{ width: 28, height: 28, opacity: 0.9, objectFit: 'cover', borderRadius: '50%' }} />
-                              ) : (
-                                <Box sx={{ width: 28, height: 28, borderRadius: '50%', bgcolor: 'rgba(255,255,255,0.2)' }} />
-                              )}
-                              <Typography sx={{ fontSize: '16px', fontWeight: 'bold' }}>{status.name}</Typography>
-                            </Stack>
-                            <Stack direction="row" alignItems="center" spacing={1}>
-                              <Tooltip title={status.isConcentration ? "取消專注" : "設為專注"}>
-                                <MuiCheckbox
-                                  checked={!!status.isConcentration}
-                                  onChange={(e) => handleUpdateDuration(status.name, { isConcentration: e.target.checked })}
-                                  icon={<StarOutlineRoundedIcon sx={{ color: 'rgba(255,255,255,0.3)', fontSize: 24 }} />}
-                                  checkedIcon={<StarRoundedIcon sx={{ color: '#fbbf24', fontSize: 24 }} />}
-                                  sx={{ p: 0.5 }}
-                                />
-                              </Tooltip>
-                              <button
-                                onClick={() => handleUpdateDuration(status.name, { duration: status.duration === -1 ? 1 : -1 })}
-                                className="px-2 py-1 flex items-center justify-center transition-colors border border-white/10 rounded-lg hover:bg-white/10"
-                              >
-                                {status.duration === -1 ? <InfinityIcon /> : <Typography sx={{ fontSize: '12px', fontWeight: 'bold', color: 'rgba(255,255,255,0.6)' }}>回合</Typography>}
-                              </button>
-                              {status.duration !== -1 && (
-                                <div className="flex items-center gap-1 bg-black/20 rounded-lg px-2 py-1">
-                                  <input
-                                    type="text"
-                                    value={status.duration}
-                                    onChange={(e) => handleUpdateDuration(status.name, { duration: e.target.value as any })}
-                                    onBlur={(e) => handleDurationBlur(status.name, e.target.value)}
-                                    className="w-10 bg-transparent text-center text-sm font-bold text-[#90caf9] outline-none [-moz-appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                  />
-                                  <span className="text-xs text-white/50">回</span>
-                                </div>
-                              )}
-                            </Stack>
-                          </Stack>
-                        </Box>
-                      ))}
-                    </Stack>
-                  )}
-                </Box>
-              )}
-            </Box>
-          </>
-        ) : (
-          <>
-            <Box sx={{ position: 'sticky', top: 0, zIndex: 50, bgcolor: '#2a2d40', px: 2.5, py: 2, borderBottom: '1px solid rgba(255,255,255,0.1)' }}>
-              <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <Stack direction="row" alignItems="center" spacing={1}>
-                  <IconButton onClick={() => setViewState("main")} size="small" sx={{ color: 'white', mr: 1 }}>
-                    <ArrowBackRoundedIcon />
-                  </IconButton>
-                  <Typography variant="h6" sx={{ fontWeight: 'bold' }}>
-                    {viewState === "create" ? "新增狀態" : "編輯狀態"}
-                  </Typography>
-                </Stack>
-                {/* Close button is completely removed here */}
-              </Box>
-            </Box>
-            
-            {/* Same flex structural setup for edit interface to match modal height */}
-            <Box sx={{ p: 2.5, overflowY: 'auto', flex: 1 }}>
-              <Stack spacing={2}>
-                <Box>
-                  <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.6)', mb: 0.5, display: 'block' }}>分類 (選填)</Typography>
-                  <input type="text" value={newStatusCategory} onChange={e => setNewStatusCategory(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-[#bb99ff]" placeholder="自訂分類..." />
-                </Box>
-                <Box>
-                  <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.6)', mb: 0.5, display: 'block' }}>狀態名稱</Typography>
-                  <input type="text" value={newStatusName} onChange={e => setNewStatusName(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-[#bb99ff]" />
-                </Box>
-                <Box>
-                  <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.6)', mb: 0.5, display: 'block' }}>圖示來源</Typography>
-                  <Stack direction="row" spacing={1}>
-                    <Select
-                      value={newStatusIconUrl}
-                      onChange={(e) => setNewStatusIconUrl(e.target.value)}
-                      displayEmpty
-                      // Explicitly render value to show the custom uploaded image safely
-                      renderValue={(selected) => {
-                        if (!selected) return <Typography sx={{ fontSize: '14px', color: 'rgba(255,255,255,0.5)' }}>請選擇或上傳圖示</Typography>;
-                        return (
-                          <Box sx={{ display: 'flex', alignItems: 'center', height: '100%' }}>
-                            <img src={selected as string} style={{ width: 28, height: 28, objectFit: 'cover', borderRadius: '50%' }} alt="icon" />
-                          </Box>
-                        );
-                      }}
-                      MenuProps={{
-                        // Increased width for the dropdown menu
-                        PaperProps: { sx: { maxHeight: 280, width: 340, bgcolor: '#2a2d40', color: 'white' } },
-                        MenuListProps: { sx: { display: 'flex', flexWrap: 'wrap', gap: 1.5, p: 1.5 } }
-                      }}
-                      sx={{ flex: 1, bgcolor: 'rgba(255,255,255,0.05)', color: 'white', '& .MuiSelect-icon': { color: 'white' }, borderRadius: 2, height: 48 }}
-                    >
-                      {allAvailableIcons.map(url => (
-                        <MenuItem value={url} key={url} sx={{ width: 48, height: 48, p: 0.5, borderRadius: 1, display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
-                          <img src={url} style={{ width: 36, height: 36, objectFit: 'cover', borderRadius: '50%' }} alt="icon" />
-                        </MenuItem>
-                      ))}
-                      {/* Hidden menu item allows custom uploaded image to be registered by Select */}
-                      {newStatusIconUrl && !allAvailableIcons.includes(newStatusIconUrl) && (
-                        <MenuItem value={newStatusIconUrl} sx={{ display: 'none' }}></MenuItem>
-                      )}
-                    </Select>
-                    
-                    {/* Replaced URL input with an Upload button */}
+
+                  <input
+                    type="text"
+                    value={draftDesc}
+                    onChange={(e) => setDraftDesc(e.target.value)}
+                    placeholder="規則說明（選填）"
+                    className="w-full rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs text-white outline-none focus:border-[#bb99ff]"
+                  />
+
+                  <Stack direction="row" justifyContent="flex-end" spacing={1}>
+                    {editingCustomName && (
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          setEditingCustomName(null);
+                          setDraftName("");
+                          setDraftDesc("");
+                          setDraftIconUrl("");
+                        }}
+                        sx={{ borderRadius: 99, fontSize: 11, color: "rgba(255,255,255,0.6)" }}
+                      >
+                        取消
+                      </Button>
+                    )}
                     <Button
-                      component="label"
-                      sx={{ bgcolor: 'rgba(255,255,255,0.1)', color: 'white', borderRadius: 2, px: 2, minWidth: '80px', '&:hover': { bgcolor: 'rgba(255,255,255,0.2)' } }}
+                      size="small"
+                      startIcon={<AddRoundedIcon />}
+                      onClick={handleSaveCustomStatus}
+                      disabled={!draftName.trim()}
+                      sx={{ borderRadius: 99, fontSize: 11, fontWeight: "bold", px: 2, bgcolor: "#bb99ff", color: "#0f172a" }}
                     >
-                      上傳
-                      <input type="file" accept="image/*" hidden onChange={handleIconUpload} />
+                      {editingCustomName ? "更新" : "新增"}
                     </Button>
                   </Stack>
-                </Box>
-                <Box>
-                  <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.6)', mb: 0.5, display: 'block' }}>狀態說明 (選填)</Typography>
-                  <input type="text" value={newStatusDesc} onChange={e => setNewStatusDesc(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-[#bb99ff]" />
-                </Box>
-                <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
-                  {viewState === "edit" && editingCustomName && (
-                    <Button onClick={() => handleDeleteCustomStatus(editingCustomName)} sx={{ color: '#ef4444', bgcolor: 'rgba(239, 68, 68, 0.1)', flex: 1, borderRadius: 2, '&:hover': { bgcolor: 'rgba(239, 68, 68, 0.2)' } }}>
-                      刪除
-                    </Button>
-                  )}
-                  <Button onClick={handleSaveCustomStatus} sx={{ bgcolor: '#bb99ff', color: '#0f172a', fontWeight: 'bold', borderRadius: 2, py: 1, flex: 2, '&:hover': { bgcolor: '#a37af7' } }}>
-                    儲存狀態
-                  </Button>
                 </Stack>
+              </Box>
+
+              {customStatuses.map((c) => (
+                <Box key={c.name} sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", p: 1, borderRadius: 2, bgcolor: "rgba(255,255,255,0.04)" }}>
+                  <Stack direction="row" alignItems="center" spacing={1}>
+                    <StatusIcon iconKey={c.iconKey} iconUrl={c.iconUrl} tone={c.tone || "control"} size={15} showFrame={true} />
+                    <Typography sx={{ fontSize: 12, fontWeight: "bold" }}>{c.name}</Typography>
+                  </Stack>
+                  <Stack direction="row" spacing={0.5}>
+                    <IconButton
+                      size="small"
+                      onClick={() => {
+                        playClickSound();
+                        setEditingCustomName(c.name);
+                        setDraftName(c.name);
+                        setDraftCategory(c.category || "自訂");
+                        setDraftTone(c.tone || "control");
+                        setDraftIconKey(c.iconKey || "sparkle");
+                        setDraftIconUrl(c.iconUrl || "");
+                        setDraftDesc(c.description || "");
+                      }}
+                      sx={{ color: "rgba(255,255,255,0.6)" }}
+                    >
+                      <ModeEditRoundedIcon fontSize="small" />
+                    </IconButton>
+                    <IconButton size="small" onClick={() => handleDeleteCustomStatus(c.name)} sx={{ color: "rgba(255,255,255,0.45)", "&:hover": { color: "#f87171" } }}>
+                      <DeleteOutlineRoundedIcon fontSize="small" />
+                    </IconButton>
+                  </Stack>
+                </Box>
+              ))}
+            </Stack>
+          </Box>
+        ) : (
+          <Box sx={{ display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0, p: 1.75, gap: 1.25 }}>
+            {/* Top preset duration strip + synced 2024 exhaustion strip */}
+            <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" useFlexGap spacing={0.75} sx={{ flexShrink: 0 }}>
+              <Stack direction="row" alignItems="center" spacing={0.5}>
+                <Typography sx={{ fontSize: 11, fontWeight: "bold", color: "rgba(255,255,255,0.55)", mr: 0.25 }}>
+                  預設時效
+                </Typography>
+                {PRESET_DURATIONS.map((p, idx) => (
+                  <Chip
+                    key={p.label}
+                    size="small"
+                    label={p.label}
+                    onClick={() => {
+                      playClickSound();
+                      setPresetIdx(idx);
+                    }}
+                    sx={{
+                      height: 24,
+                      fontSize: 11,
+                      fontWeight: "bold",
+                      bgcolor: presetIdx === idx ? "#bb99ff" : "rgba(255,255,255,0.07)",
+                      color: presetIdx === idx ? "#0f172a" : "rgba(255,255,255,0.75)",
+                    }}
+                  />
+                ))}
               </Stack>
+
+              {selectedTokenIds.length > 0 && (
+                <Stack direction="row" alignItems="center" spacing={0.35} sx={{ bgcolor: "rgba(244,63,94,0.12)", px: 1, py: 0.35, borderRadius: 99, border: "1px solid rgba(244,63,94,0.3)" }}>
+                  <Typography sx={{ fontSize: 10, fontWeight: "bold", color: "#fda4af", mr: 0.25 }}>
+                    力竭
+                  </Typography>
+                  {[0, 1, 2, 3, 4, 5, 6].map((lvl) => (
+                    <Button
+                      key={lvl}
+                      size="small"
+                      onClick={() => {
+                        playClickSound();
+                        updateCharacterExhaustion(selectedTokenIds, lvl);
+                      }}
+                      sx={{
+                        minWidth: 20,
+                        height: 20,
+                        p: 0,
+                        borderRadius: "50%",
+                        fontSize: 10,
+                        fontWeight: "bold",
+                        bgcolor: singleSheet?.exhaustion === lvl ? "#f43f5e" : "rgba(255,255,255,0.08)",
+                        color: singleSheet?.exhaustion === lvl ? "white" : "rgba(255,255,255,0.7)",
+                      }}
+                    >
+                      {lvl}
+                    </Button>
+                  ))}
+                </Stack>
+              )}
+            </Stack>
+
+            {/* Category filter chips */}
+            <Stack direction="row" spacing={0.6} flexWrap="wrap" useFlexGap sx={{ flexShrink: 0 }}>
+              {categories.map((cat) => (
+                <Chip
+                  key={cat}
+                  size="small"
+                  label={cat}
+                  onClick={() => {
+                    playClickSound();
+                    setCategoryFilter(cat);
+                  }}
+                  sx={{
+                    height: 24,
+                    fontSize: 11,
+                    fontWeight: "bold",
+                    bgcolor: categoryFilter === cat ? "rgba(187,153,255,0.24)" : "rgba(255,255,255,0.05)",
+                    color: categoryFilter === cat ? "#e9d5ff" : "rgba(255,255,255,0.65)",
+                    border: categoryFilter === cat ? "1px solid rgba(187,153,255,0.5)" : "1px solid transparent",
+                  }}
+                />
+              ))}
+            </Stack>
+
+            {/* One-click instant status icon grid */}
+            <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto", pr: 0.5 }}>
+              <Box sx={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 0.9 }}>
+                {filteredStatuses.map((def) => {
+                  const isActive = activeStatusesOnSelected.some((s) => s.name === def.name);
+                  const style = STATUS_TONE_STYLES[def.tone];
+                  const immuneCount = def.conditionId
+                    ? selectedTokenIds.filter((id) =>
+                        sheetMap[id]?.conditionImmunities.includes(def.conditionId!)
+                      ).length
+                    : 0;
+
+                  return (
+                    <FloatingHoverCard
+                      key={def.name}
+                      cardWidth={210}
+                      content={
+                        <Box>
+                          <Typography sx={{ fontSize: 12, fontWeight: "bold", color: style.color, mb: 0.35 }}>
+                            {def.name}
+                          </Typography>
+                          <Typography sx={{ fontSize: 11, color: "#cbd5e1" }}>
+                            {def.description || "點一下立即套用或移除"}
+                          </Typography>
+                          {immuneCount > 0 && (
+                            <Typography sx={{ fontSize: 11, color: "#fbbf24", fontWeight: "bold", mt: 0.5 }}>
+                              警告：有 {immuneCount} 個目標免疫此狀態
+                            </Typography>
+                          )}
+                        </Box>
+                      }
+                    >
+                      <Box
+                        onClick={() => handleInstantToggleStatus(def)}
+                        sx={{
+                          width: "100%",
+                          position: "relative",
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: 0.55,
+                          py: 1.15,
+                          px: 0.5,
+                          borderRadius: 2.5,
+                          cursor: "pointer",
+                          bgcolor: isActive ? style.bg : "rgba(255,255,255,0.04)",
+                          border: isActive ? `1.5px solid ${style.border}` : "1px solid rgba(255,255,255,0.06)",
+                          boxShadow: isActive ? style.glow : "none",
+                          transition: "all 0.14s",
+                          "&:hover": { bgcolor: isActive ? style.bg : "rgba(255,255,255,0.09)" },
+                        }}
+                      >
+                        {immuneCount > 0 && (
+                          <WarningAmberRoundedIcon sx={{ position: "absolute", top: 4, right: 4, fontSize: 13, color: "#fbbf24" }} />
+                        )}
+                        <StatusIcon iconKey={def.iconKey} iconUrl={def.iconUrl} tone={def.tone} size={18} showFrame={true} />
+                        <Typography sx={{ fontSize: 11, fontWeight: "bold", color: isActive ? style.color : "#e2e8f0" }} noWrap>
+                          {def.name}
+                        </Typography>
+                      </Box>
+                    </FloatingHoverCard>
+                  );
+                })}
+              </Box>
             </Box>
-          </>
+
+            {/* Bottom live active statuses quick-tweak strip */}
+            <Box
+              sx={{
+                pt: 1.1,
+                borderTop: "1px solid rgba(255,255,255,0.08)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 0.75,
+                flexShrink: 0,
+              }}
+            >
+              <Stack direction="row" alignItems="center" justifyContent="space-between">
+                <Typography sx={{ fontSize: 11, fontWeight: "bold", color: "rgba(255,255,255,0.55)" }}>
+                  作用中狀態即時微調（{activeStatusesOnSelected.length}）
+                </Typography>
+                {activeStatusesOnSelected.length > 0 && (
+                  <Button size="small" onClick={handleClearSelectedStatuses} sx={{ fontSize: 10, color: "#fda4af", minWidth: 0, p: 0 }}>
+                    全部清空
+                  </Button>
+                )}
+              </Stack>
+
+              {activeStatusesOnSelected.length === 0 ? (
+                <Typography sx={{ fontSize: 11, color: "rgba(255,255,255,0.3)" }}>
+                  點擊上方圖示即可立即套用
+                </Typography>
+              ) : (
+                <Stack direction="row" spacing={0.75} sx={{ overflowX: "auto", pb: 0.25 }}>
+                  {activeStatusesOnSelected.map((st) => {
+                    const def = findStatusDef(st.name, customStatuses);
+                    const tone = (st.tone || def?.tone || "control") as StatusTone;
+                    const style = STATUS_TONE_STYLES[tone];
+                    return (
+                      <Stack
+                        key={st.name}
+                        direction="row"
+                        alignItems="center"
+                        spacing={0.4}
+                        sx={{
+                          px: 1,
+                          py: 0.4,
+                          borderRadius: 99,
+                          bgcolor: style.bg,
+                          border: `1px solid ${style.border}`,
+                          flexShrink: 0,
+                        }}
+                      >
+                        <StatusIcon iconKey={st.iconKey || def?.iconKey} iconUrl={st.iconUrl || def?.iconUrl} tone={tone} size={13} />
+                        <Typography sx={{ fontSize: 11, fontWeight: "bold", color: style.color }}>{st.name}</Typography>
+                        <IconButton
+                          size="small"
+                          onClick={() =>
+                            mutateActiveStatus(st.name, (s) => ({ ...s, isConcentration: !s.isConcentration }))
+                          }
+                          sx={{ p: 0.15 }}
+                        >
+                          {st.isConcentration ? (
+                            <StarRoundedIcon sx={{ fontSize: 14, color: "#fbbf24" }} />
+                          ) : (
+                            <StarOutlineRoundedIcon sx={{ fontSize: 14, color: "rgba(255,255,255,0.35)" }} />
+                          )}
+                        </IconButton>
+                        <Button
+                          size="small"
+                          onClick={() =>
+                            mutateActiveStatus(st.name, (s) => {
+                              if (s.duration < 0) return { ...s, duration: 1, unit: "round" };
+                              if ((s.unit || "round") === "round") return { ...s, duration: 10, unit: "minute" };
+                              return { ...s, duration: -1, unit: "round" };
+                            })
+                          }
+                          sx={{ minWidth: 0, px: 0.6, py: 0, fontSize: 10, fontFamily: "monospace", fontWeight: "bold", color: "white" }}
+                        >
+                          {formatStatusDuration(st.duration, st.unit)}
+                        </Button>
+                        {st.duration > 0 && (
+                          <>
+                            <Button
+                              size="small"
+                              onClick={() =>
+                                mutateActiveStatus(st.name, (s) => {
+                                  const step = s.unit === "minute" ? 10 : 1;
+                                  return { ...s, duration: Math.max(1, s.duration - step) };
+                                })
+                              }
+                              sx={{ minWidth: 18, p: 0, color: "white", fontWeight: "bold" }}
+                            >
+                              -
+                            </Button>
+                            <Button
+                              size="small"
+                              onClick={() =>
+                                mutateActiveStatus(st.name, (s) => {
+                                  const step = s.unit === "minute" ? 10 : 1;
+                                  return { ...s, duration: s.duration + step };
+                                })
+                              }
+                              sx={{ minWidth: 18, p: 0, color: "white", fontWeight: "bold" }}
+                            >
+                              +
+                            </Button>
+                          </>
+                        )}
+                        <IconButton
+                          size="small"
+                          onClick={() => mutateActiveStatus(st.name, () => null)}
+                          sx={{ p: 0.15, color: "rgba(255,255,255,0.6)", "&:hover": { color: "#f87171" } }}
+                        >
+                          <CloseIcon sx={{ fontSize: 13 }} />
+                        </IconButton>
+                      </Stack>
+                    );
+                  })}
+                </Stack>
+              )}
+            </Box>
+          </Box>
         )}
-      </Dialog>
-    </div>
+      </Box>
+    </Box>
   );
 }

@@ -38,3 +38,87 @@ body {
 :not(html):not(body)::-webkit-scrollbar-thumb:active {
   background-color: rgba(255, 255, 255, 0.61);
 }
+/* Hide native browser number input spin buttons globally */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+@keyframes orbPulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 1;
+  }
+}
+
+.status-orb-pulse {
+  animation: orbPulse 2.4s ease-in-out infinite;
+}
+/* Hide native browser number input spin buttons */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+@keyframes orbPulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 1;
+  }
+}
+
+.status-orb-pulse {
+  animation: orbPulse 2.4s ease-in-out infinite;
+}
+
+@keyframes goldHaloPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.72), 0 0 10px rgba(251, 191, 36, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 2.5px rgba(253, 224, 71, 0.95), 0 0 16px rgba(251, 191, 36, 0.65);
+  }
+}
+
+.inspiration-halo {
+  animation: goldHaloPulse 2.8s ease-in-out infinite;
+}
+
+@keyframes toastMarquee {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.toast-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: toastMarquee 16s linear infinite;
+}
+
+.toast-marquee-track:hover {
+  animation-play-state: paused;
+}
