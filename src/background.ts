@@ -1,5 +1,4 @@
 import OBR, { isImage, Item } from "@owlbear-rodeo/sdk";
-
 import { getPluginId } from "./helpers/getPluginId";
 import { isPlainObject } from "./helpers/isPlainObject";
 import { focusItem } from "./helpers/findItem";
@@ -7,12 +6,12 @@ import {
   extractCharacterSnapshot,
   clearLinkedConcentrationStatuses,
 } from "./helpers/characterSheetBridge";
-import { getBoundTokenId, parseCollabState } from "./helpers/roomCollabStore";
-import { CustomStatusDef } from "./helpers/statusConfig";
-import { syncMapStatusBadges } from "./helpers/mapStatusBadges";
+import { getBoundTokenId } from "./helpers/roomCollabStore";
 import {
   SLIDESHOW_MODAL_ID,
   subscribeSlideshowBroadcast,
+  sendSlideshowBroadcast,
+  loadChaptersFromIDB,
   saveUnlockedChapterForPlayer,
   savePlayerLibrary,
   saveLiveSession,
@@ -27,10 +26,10 @@ let lastActiveTime: number | undefined = undefined;
 let currentRole: "GM" | "PLAYER" = "PLAYER";
 let currentPlayerId = "";
 let initiativeWriteQueue: Promise<void> = Promise.resolve();
-const prevConcentratingIds = new Set<string>();
-let showMapBadgesEnabled = false;
-let roomCustomStatuses: CustomStatusDef[] = [];
-let badgeSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let concCheckTimer: ReturnType<typeof setTimeout> | null = null;
+const prevConcentratingMap = new Map<string, string>();
+let hasSeededConcentration = false;
+
 interface ActiveMeta {
   active: boolean;
   lastActiveTime?: number;
@@ -53,7 +52,7 @@ function openPersistentTurnBanner() {
       id: TOAST_ID,
       url: "/src/action/action.html?toast=true",
       height: 82,
-      width: 520,
+      width: 560,
       disableClickAway: true,
       anchorOrigin: { horizontal: "CENTER", vertical: "TOP" },
       transformOrigin: { horizontal: "CENTER", vertical: "TOP" },
@@ -61,23 +60,94 @@ function openPersistentTurnBanner() {
     .catch(() => {});
 }
 
+// Track active concentration spells and statuses so ending or switching spells clears linked targets
+async function syncConcentrationCascade(items: Item[], seedOnly = false): Promise<void> {
+  const currentMap = new Map<string, string>();
+
+  for (const item of items) {
+    if (!isImage(item)) continue;
+    const snap = extractCharacterSnapshot(item);
+    const initMeta = item.metadata[getPluginId("metadata")] as { statuses?: any[] } | undefined;
+    const hasStatusConc = Array.isArray(initMeta?.statuses)
+      ? initMeta!.statuses.some((s) => (s.name === "專注" || s.isConcentration) && s.duration !== 0)
+      : false;
+    const isAlive = !snap.hasSheet || snap.maxHp <= 0 || snap.hp > 0;
+
+    if (!isAlive) continue;
+
+    if (snap.concentratingSpell) {
+      currentMap.set(item.id, `spell:${snap.concentratingSpell.id}`);
+    } else if (hasStatusConc) {
+      currentMap.set(item.id, "status:conc");
+    }
+  }
+
+  if (!seedOnly && hasSeededConcentration) {
+    for (const [oldId, oldSig] of Array.from(prevConcentratingMap.entries())) {
+      const nextSig = currentMap.get(oldId);
+      const ended = !nextSig;
+      const switchedSpell =
+        oldSig.startsWith("spell:") && nextSig?.startsWith("spell:") && nextSig !== oldSig;
+
+      if (ended || switchedSpell) {
+        const cleared = await clearLinkedConcentrationStatuses(oldId);
+        if (cleared > 0) {
+          OBR.notification
+            .show(`施法者專注結束，已同步解除 ${cleared} 項關聯狀態`, "INFO")
+            .catch(() => {});
+        }
+      }
+    }
+  }
+
+  prevConcentratingMap.clear();
+  for (const [id, sig] of currentMap.entries()) {
+    prevConcentratingMap.set(id, sig);
+  }
+  hasSeededConcentration = true;
+}
+
 OBR.onReady(() => {
-  const applyRoomBadgeSettings = (roomMeta: Record<string, any>) => {
-    const collab = parseCollabState(roomMeta);
-    showMapBadgesEnabled = collab.showMapBadges;
-    const custom = roomMeta[getPluginId("customStatuses")] as CustomStatusDef[] | undefined;
-    roomCustomStatuses = Array.isArray(custom) ? custom : [];
+  const seedInitialSceneState = async () => {
+    const ready = await OBR.scene.isReady();
+    if (!ready) {
+      prevConcentratingMap.clear();
+      hasSeededConcentration = false;
+      return;
+    }
+    const items = await OBR.scene.items.getItems();
+    await syncConcentrationCascade(items, true);
+
+    // Clean up any leftover map status badge shapes from earlier builds
     if (currentRole === "GM") {
-      OBR.scene.items.getItems().then((items) => {
-        syncMapStatusBadges(items, showMapBadgesEnabled, roomCustomStatuses);
-      });
+      const badgeKey = getPluginId("statusBadge");
+      const leftoverIds = items
+        .filter((i) => i.metadata && i.metadata[badgeKey] !== undefined)
+        .map((i) => i.id);
+      if (leftoverIds.length > 0) {
+        await OBR.scene.items.deleteItems(leftoverIds).catch(() => {});
+      }
     }
   };
-  OBR.room.getMetadata().then(applyRoomBadgeSettings);
-  OBR.room.onMetadataChange(applyRoomBadgeSettings);
+
   Promise.all([OBR.player.getRole(), OBR.player.getId()]).then(([role, pid]) => {
     currentRole = role;
     currentPlayerId = pid;
+    seedInitialSceneState();
+
+    // Ask GM for currently public slideshow chapters when a player joins late
+    if (role === "PLAYER") {
+      sendSlideshowBroadcast({
+        type: "SLIDESHOW_REQUEST_LIBRARY",
+        requesterId: pid,
+      }).catch(() => {});
+    }
+  });
+
+  OBR.scene.onReadyChange(() => {
+    prevConcentratingMap.clear();
+    hasSeededConcentration = false;
+    seedInitialSceneState();
   });
 
   OBR.player.onChange((player) => {
@@ -115,18 +185,33 @@ OBR.onReady(() => {
       });
   });
 
-  // Receive DM slideshow presentations and manual public library sync
+  // Handle slideshow presentations, manual library sync, and late-joiner requests
   subscribeSlideshowBroadcast(async (payload) => {
-    if (!payload || !payload.type || currentRole === "GM") return;
+    if (!payload || !payload.type) return;
+
+    if (payload.type === "SLIDESHOW_REQUEST_LIBRARY" && currentRole === "GM") {
+      const chapters = await loadChaptersFromIDB(true);
+      const publicOnly = chapters.filter((c) => c.unlocked);
+      if (publicOnly.length > 0) {
+        await sendSlideshowBroadcast({
+          type: "SLIDESHOW_SYNC_LIBRARY",
+          chapters: publicOnly,
+          targetPlayerIds: payload.requesterId ? [payload.requesterId] : ["ALL"],
+        });
+      }
+      return;
+    }
+
+    if (currentRole === "GM") return;
+
+    const targets: string[] = Array.isArray(payload.targetPlayerIds) ? payload.targetPlayerIds : ["ALL"];
+    const isTargeted = targets.includes("ALL") || targets.includes(currentPlayerId);
+    if (!isTargeted) return;
 
     if (payload.type === "SLIDESHOW_SYNC_LIBRARY" && Array.isArray(payload.chapters)) {
       savePlayerLibrary(payload.chapters);
       return;
     }
-
-    const targets: string[] = Array.isArray(payload.targetPlayerIds) ? payload.targetPlayerIds : ["ALL"];
-    const isTargeted = targets.includes("ALL") || targets.includes(currentPlayerId);
-    if (!isTargeted) return;
 
     if (payload.type === "SLIDESHOW_PRESENT" && payload.chapter) {
       playSwitchSound();
@@ -141,7 +226,7 @@ OBR.onReady(() => {
       });
 
       const [vw, vh] = await Promise.all([OBR.viewport.getWidth(), OBR.viewport.getHeight()]);
-      const width = Math.min(960, Math.max(560, Math.floor(vw * 0.9)));
+      const width = Math.min(980, Math.max(580, Math.floor(vw * 0.9)));
       const height = Math.min(680, Math.max(460, Math.floor(vh * 0.86)));
 
       await OBR.modal.open({
@@ -177,40 +262,13 @@ OBR.onReady(() => {
     }
   });
 
-  // Watch scene items for active turns and automatic concentration cascade cleanup
+  // Watch scene items for active turns and throttled concentration cascade cleanup
   OBR.scene.items.onChange(async (items: Item[]) => {
-    // Cascade-clear linked statuses automatically on GM client when concentration ends or caster drops
     if (currentRole === "GM") {
-      const currentConcIds = new Set<string>();
-      for (const item of items) {
-        if (!isImage(item)) continue;
-        const snap = extractCharacterSnapshot(item);
-        const initMeta = item.metadata[getPluginId("metadata")] as { statuses?: any[] } | undefined;
-        const hasStatusConc = Array.isArray(initMeta?.statuses)
-          ? initMeta!.statuses.some((s) => (s.name === "專注" || s.isConcentration) && s.duration !== 0)
-          : false;
-        const isAlive = !snap.hasSheet || snap.maxHp <= 0 || snap.hp > 0;
-        if ((snap.concentratingSpell || hasStatusConc) && isAlive) {
-          currentConcIds.add(item.id);
-        }
-      }
-
-      for (const oldId of Array.from(prevConcentratingIds)) {
-        if (!currentConcIds.has(oldId)) {
-          prevConcentratingIds.delete(oldId);
-          const cleared = await clearLinkedConcentrationStatuses(oldId);
-          if (cleared > 0) {
-            OBR.notification.show(`施法者專注中斷，已自動解除 ${cleared} 項關聯狀態`, "INFO").catch(() => {});
-          }
-        }
-      }
-      if (badgeSyncTimer) clearTimeout(badgeSyncTimer);
-      badgeSyncTimer = setTimeout(() => {
-        syncMapStatusBadges(items, showMapBadgesEnabled, roomCustomStatuses);
-      }, 180);
-      for (const id of currentConcIds) {
-        prevConcentratingIds.add(id);
-      }
+      if (concCheckTimer) clearTimeout(concCheckTimer);
+      concCheckTimer = setTimeout(() => {
+        syncConcentrationCascade(items, false);
+      }, 150);
     }
 
     const activeItem = items.find((item) => {

@@ -36,6 +36,7 @@ import {
   extractCharacterSnapshot,
   getFuzzyHealthStatus,
   clearCharacterConcentration,
+  clearLinkedConcentrationStatuses,
   updateCharacterDeathSaves,
   rollD20WithBonus,
 } from "../helpers/characterSheetBridge";
@@ -53,14 +54,20 @@ const QUICK_DURATIONS: Array<{ label: string; duration: number; unit: StatusDura
   { label: "常駐", duration: -1, unit: "round" },
 ];
 
+interface LinkedTargetInfo {
+  tokenId: string;
+  tokenName: string;
+  statusName: string;
+}
+
 export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) {
   const params = new URLSearchParams(window.location.search);
   const tokenId = forcedTokenId || params.get("id") || "";
 
   const [role, setRole] = useState<"GM" | "PLAYER">("PLAYER");
   const [tokenItem, setTokenItem] = useState<Item | null>(null);
+  const [linkedTargets, setLinkedTargets] = useState<LinkedTargetInfo[]>([]);
   const [customStatuses, setCustomStatuses] = useState<CustomStatusDef[]>([]);
-  const [concDmgInput, setConcDmgInput] = useState("");
   const [presetIdx, setPresetIdx] = useState(0);
 
   useEffect(() => {
@@ -85,16 +92,28 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
       };
     }
 
-    const loadToken = async () => {
-      const items = await OBR.scene.items.getItems([tokenId]);
-      if (items.length > 0) setTokenItem(items[0]);
-    };
-    loadToken();
-
-    const unsubScene = OBR.scene.items.onChange((items) => {
+    const syncFromScene = (items: Item[]) => {
       const found = items.find((i) => i.id === tokenId);
       if (found) setTokenItem(found);
-    });
+
+      const metaKey = getPluginId("metadata");
+      const linked: LinkedTargetInfo[] = [];
+      for (const item of items) {
+        if (!isImage(item)) continue;
+        const m = item.metadata[metaKey] as { statuses?: TokenStatus[] } | undefined;
+        if (!m || !Array.isArray(m.statuses)) continue;
+        const name = (item as any).text?.plainText || item.name || "未命名";
+        for (const st of m.statuses) {
+          if (st.duration !== 0 && st.linkedCasterId === tokenId) {
+            linked.push({ tokenId: item.id, tokenName: name, statusName: st.name });
+          }
+        }
+      }
+      setLinkedTargets(linked);
+    };
+
+    OBR.scene.items.getItems().then(syncFromScene);
+    const unsubScene = OBR.scene.items.onChange(syncFromScene);
 
     return () => {
       unsubRole();
@@ -146,10 +165,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
   const canOperateSheet = role === "GM" || (sheet.hasSheet && sheet.sheetPermission === "edit");
   const isDowned = canSeeExact && sheet.hasSheet && sheet.maxHp > 0 && sheet.hp <= 0;
   const fuzzy = getFuzzyHealthStatus(sheet.hp, sheet.maxHp);
-  const parsedDmg = Math.max(0, parseInt(concDmgInput, 10) || 0);
-  const concDc = Math.max(10, Math.floor(parsedDmg / 2));
 
-  // Write sanitized statuses without forcing non-initiative tokens into combat tracker
   const writeStatuses = async (nextStatuses: TokenStatus[]) => {
     const cleanedList = nextStatuses.map(cleanTokenStatus);
     await OBR.scene.items.updateItems([tokenItem.id], (items) => {
@@ -178,10 +194,16 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
     const exists = statuses.some((s) => s.name === def.name);
     if (exists) {
       await writeStatuses(statuses.filter((s) => s.name !== def.name));
+      if (def.name === "專注" && !sheet.concentratingSpell) {
+        const clearedCount = await clearLinkedConcentrationStatuses(tokenItem.id);
+        if (clearedCount > 0) {
+          OBR.notification.show(`已結束專注並同步移除 ${clearedCount} 項關聯狀態`, "INFO").catch(() => {});
+        }
+      }
       return;
     }
     const preset = QUICK_DURATIONS[presetIdx] || QUICK_DURATIONS[0];
-    const entry: TokenStatus = {
+    const entry = cleanTokenStatus({
       name: def.name,
       duration: preset.duration,
       unit: preset.unit,
@@ -190,7 +212,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
       tone: def.tone || "control",
       description: def.description,
       isConcentration: def.name === "專注",
-    };
+    });
     await writeStatuses([...statuses, entry]);
   };
 
@@ -200,6 +222,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
   ) => {
     if (role !== "GM") return;
     playClickSound();
+    let removedConcentration = false;
     const next: TokenStatus[] = [];
     for (const st of statuses) {
       if (st.name !== name) {
@@ -207,10 +230,22 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
         continue;
       }
       const updated = updater(st);
-      if (updated) next.push(updated);
+      if (updated) {
+        next.push(updated);
+      } else if (st.name === "專注" || st.isConcentration) {
+        removedConcentration = true;
+      }
     }
     await writeStatuses(next);
+    if (removedConcentration && !sheet.concentratingSpell) {
+      const clearedCount = await clearLinkedConcentrationStatuses(tokenItem.id);
+      if (clearedCount > 0) {
+        OBR.notification.show(`已結束專注並同步移除 ${clearedCount} 項關聯狀態`, "INFO").catch(() => {});
+      }
+    }
   };
+
+  const uniqueLinkedTokenCount = new Set(linkedTargets.map((t) => t.tokenId)).size;
 
   return (
     <Box
@@ -371,9 +406,13 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
             </Box>
           )}
 
-          {/* Concentration spell & cascade check */}
-          {sheet.concentratingSpell && (
-            <Box
+          {/* Concentration spell and linked targets overview */}
+          {(sheet.concentratingSpell || linkedTargets.length > 0) && (
+            <Stack
+              direction="row"
+              alignItems="center"
+              justifyContent="space-between"
+              spacing={1.25}
               sx={{
                 p: 1.5,
                 borderRadius: 3,
@@ -381,83 +420,82 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
                 border: "1px solid rgba(52,211,153,0.4)",
               }}
             >
-              <Stack direction="row" alignItems="center" spacing={1} mb={canOperateSheet ? 1 : 0}>
-                <AutoAwesomeRoundedIcon sx={{ fontSize: 18, color: "#34d399" }} />
-                <Box>
-                  <Typography sx={{ fontSize: 11, color: "#6ee7b7", fontWeight: "bold" }}>
-                    維持專注法術
-                  </Typography>
-                  <Typography sx={{ fontSize: 14, fontWeight: 900, color: "white" }}>
-                    {sheet.concentratingSpell.name}
-                    {sheet.concentratingSpell.castLevel ? `・${sheet.concentratingSpell.castLevel} 環` : ""}
-                  </Typography>
+              <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0 }}>
+                <AutoAwesomeRoundedIcon sx={{ fontSize: 18, color: "#34d399", flexShrink: 0 }} />
+                <Box sx={{ minWidth: 0 }}>
+                  <Stack direction="row" alignItems="center" spacing={0.75} flexWrap="wrap" useFlexGap>
+                    <Typography sx={{ fontSize: 11, color: "#6ee7b7", fontWeight: "bold" }}>
+                      {sheet.concentratingSpell ? "維持專注法術" : "專注連結中"}
+                    </Typography>
+                    {linkedTargets.length > 0 && (
+                      <FloatingHoverCard
+                        cardWidth={210}
+                        content={
+                          <Box>
+                            <Typography sx={{ fontSize: 11, fontWeight: 900, color: "#34d399", mb: 0.5 }}>
+                              中斷專注將同步解除：
+                            </Typography>
+                            <Stack spacing={0.35}>
+                              {linkedTargets.map((lt, idx) => (
+                                <Typography key={`${lt.tokenId}-${lt.statusName}-${idx}`} sx={{ fontSize: 11, color: "#e2e8f0" }}>
+                                  {lt.tokenName}・{lt.statusName}
+                                </Typography>
+                              ))}
+                            </Stack>
+                          </Box>
+                        }
+                      >
+                        <Chip
+                          size="small"
+                          icon={<LinkRoundedIcon sx={{ fontSize: 12, color: "#34d399 !important" }} />}
+                          label={`連結 ${uniqueLinkedTokenCount} 位目標`}
+                          sx={{
+                            height: 20,
+                            bgcolor: "rgba(16,185,129,0.22)",
+                            color: "#a7f3d0",
+                            fontSize: 10,
+                            fontWeight: "bold",
+                            cursor: "help",
+                          }}
+                        />
+                      </FloatingHoverCard>
+                    )}
+                  </Stack>
+                  {sheet.concentratingSpell && (
+                    <Typography sx={{ fontSize: 14, fontWeight: 900, color: "white", mt: 0.2 }} noWrap>
+                      {sheet.concentratingSpell.name}
+                      {sheet.concentratingSpell.castLevel ? `・${sheet.concentratingSpell.castLevel} 環` : ""}
+                    </Typography>
+                  )}
                 </Box>
               </Stack>
 
               {canOperateSheet && (
-                <Stack direction="row" spacing={0.75} alignItems="center">
-                  <input
-                    type="number"
-                    min={0}
-                    value={concDmgInput}
-                    onChange={(e) => setConcDmgInput(e.target.value)}
-                    placeholder="輸入傷害"
-                    className="w-24 rounded-full bg-black/40 border border-white/15 px-3 py-1 text-center text-xs font-bold text-white outline-none"
-                  />
-                  <Button
-                    size="small"
-                    onClick={async () => {
-                      playRollSound();
-                      const res = rollD20WithBonus(sheet.conSaveBonus);
-                      const ok = res.total >= concDc;
-                      if (!ok) {
-                        const clearedCount = await clearCharacterConcentration(tokenItem.id);
-                        const suffix = clearedCount > 0 ? `，並同步解除 ${clearedCount} 項關聯狀態` : "";
-                        OBR.notification
-                          .show(`${tokenName} 專注檢定 DC ${concDc} 擲出 ${res.total} 失敗，專注中斷${suffix}`, "WARNING")
-                          .catch(() => {});
-                      } else {
-                        OBR.notification
-                          .show(`${tokenName} 專注檢定 DC ${concDc} 擲出 ${res.total} 成功，維持專注`, "SUCCESS")
-                          .catch(() => {});
-                      }
-                    }}
-                    sx={{
-                      borderRadius: 99,
-                      fontSize: 11,
-                      fontWeight: "bold",
-                      px: 1.75,
-                      bgcolor: "#10b981",
-                      color: "#0f172a",
-                      "&:hover": { bgcolor: "#34d399" },
-                    }}
-                  >
-                    DC {concDc} 體豁
-                  </Button>
-                  <Button
-                    size="small"
-                    onClick={async () => {
-                      playClickSound();
-                      const clearedCount = await clearCharacterConcentration(tokenItem.id);
-                      if (clearedCount > 0) {
-                        OBR.notification.show(`已中斷專注並同步移除 ${clearedCount} 項關聯狀態`, "INFO").catch(() => {});
-                      }
-                    }}
-                    sx={{
-                      borderRadius: 99,
-                      fontSize: 11,
-                      fontWeight: "bold",
-                      px: 1.25,
-                      bgcolor: "rgba(244,63,94,0.22)",
-                      color: "#fda4af",
-                      "&:hover": { bgcolor: "rgba(244,63,94,0.38)" },
-                    }}
-                  >
-                    中斷
-                  </Button>
-                </Stack>
+                <Button
+                  size="small"
+                  onClick={async () => {
+                    playClickSound();
+                    const clearedCount = sheet.concentratingSpell
+                      ? await clearCharacterConcentration(tokenItem.id)
+                      : await clearLinkedConcentrationStatuses(tokenItem.id);
+                    const suffix = clearedCount > 0 ? `，並同步移除 ${clearedCount} 項關聯狀態` : "";
+                    OBR.notification.show(`已中斷 ${tokenName} 的專注${suffix}`, "INFO").catch(() => {});
+                  }}
+                  sx={{
+                    borderRadius: 99,
+                    fontSize: 11,
+                    fontWeight: "bold",
+                    px: 1.75,
+                    flexShrink: 0,
+                    bgcolor: "rgba(244,63,94,0.22)",
+                    color: "#fda4af",
+                    "&:hover": { bgcolor: "rgba(244,63,94,0.38)" },
+                  }}
+                >
+                  中斷專注
+                </Button>
               )}
-            </Box>
+            </Stack>
           )}
 
           {/* Death saves when downed */}
@@ -645,7 +683,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
             )}
           </Box>
 
-          {/* Scheme A: DM inline one-click quick status toggle grid */}
+          {/* DM inline one-click quick status toggle grid */}
           {role === "GM" && (
             <Box
               sx={{

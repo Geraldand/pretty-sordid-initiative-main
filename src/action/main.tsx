@@ -7,6 +7,7 @@ import { TipToast } from "../hud/TipToast";
 import { UnitInspectModal } from "../modals/UnitInspectModal";
 import { TimeCommandModal } from "../modals/TimeCommandModal";
 import { SlideshowModal } from "../modals/SlideshowModal";
+import { BackupModal } from "../modals/BackupModal";
 import { PluginGate } from "../components/PluginGate";
 import { PluginThemeProvider } from "../components/PluginThemeProvider";
 import "../index.css";
@@ -20,6 +21,7 @@ const isTip = params.get("tip") === "true";
 const isInspect = params.get("inspect") === "true";
 const isTime = params.get("time") === "true";
 const isSlideshow = params.get("slideshow") === "true";
+const isBackup = params.get("backup") === "true";
 
 OBR.onReady(() => {
   handleSetRoundNumberMessage((data) => {
@@ -33,6 +35,7 @@ function renderRouteView() {
   if (isInspect) return <UnitInspectModal />;
   if (isTime) return <TimeCommandModal />;
   if (isSlideshow) return <SlideshowModal />;
+  if (isBackup) return <BackupModal />;
   return <App />;
 }
 

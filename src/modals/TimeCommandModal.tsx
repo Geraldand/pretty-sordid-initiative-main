@@ -66,6 +66,12 @@ export function TimeCommandModal() {
     commit({ ...state, day: safeDay, deadlines: nextDeadlines });
   };
 
+  const handleSelectPeriodDirect = (idx: number) => {
+    if (role !== "GM" || idx === state.timeIndex) return;
+    playClickSound();
+    commit({ ...state, timeIndex: idx });
+  };
+
   const handleAdvance = async (minutes: number, advanceDays = 0, stepPeriod = false) => {
     if (role !== "GM") return;
     playClickSound();
@@ -156,17 +162,17 @@ export function TimeCommandModal() {
         overflow: "hidden",
       }}
     >
-      {/* Top ambient control strip */}
+      {/* Top ambient header */}
       <Box
         sx={{
           px: 2.5,
-          py: 2,
+          py: 1.75,
           background: period.cardGradient,
           borderBottom: "1px solid rgba(255,255,255,0.1)",
           flexShrink: 0,
         }}
       >
-        <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1.5}>
+        <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1.25}>
           <Stack direction="row" alignItems="center" spacing={1}>
             <AccessTimeRoundedIcon sx={{ color: period.accent }} />
             <Typography sx={{ fontSize: 16, fontWeight: 900 }}>時間與歷程</Typography>
@@ -178,7 +184,7 @@ export function TimeCommandModal() {
                     時間連動說明
                   </Typography>
                   <Typography sx={{ fontSize: 11, color: "#cbd5e1" }}>
-                    推進分鐘或小時時，系統會自動扣除所有以分鐘計時的單位狀態與火把倒數；增減天數時會同步連動劇情天數倒數，且整個主面板背景色調會隨目前時段自動切換。
+                    推進分鐘或小時將自動扣除場上分鐘制狀態與火把計時；點擊下方六段時段軸可直接切換晝夜並同步全域背景氛圍。
                   </Typography>
                 </Box>
               }
@@ -199,7 +205,7 @@ export function TimeCommandModal() {
                     playClickSound();
                     commit({ ...state, elapsedMinutes: 0 });
                   }}
-                  sx={{ color: "rgba(255,255,255,0.65)" }}
+                  sx={{ color: "rgba(255,255,255,0.65)", "&:hover": { color: "white" } }}
                 >
                   <RestartAltRoundedIcon fontSize="small" />
                 </IconButton>
@@ -218,10 +224,54 @@ export function TimeCommandModal() {
           </Stack>
         </Stack>
 
-        {/* Direct Day Editor + Period + Weather pills */}
+        {/* 6-segment visual day/night period selector bar */}
+        <Box
+          sx={{
+            display: "grid",
+            gridTemplateColumns: "repeat(6, 1fr)",
+            gap: 0.5,
+            p: 0.45,
+            mb: 1.25,
+            borderRadius: 99,
+            bgcolor: "rgba(0,0,0,0.34)",
+            border: "1px solid rgba(255,255,255,0.1)",
+          }}
+        >
+          {TIME_PERIODS.map((p, idx) => {
+            const active = state.timeIndex === idx;
+            return (
+              <Button
+                key={p.id}
+                size="small"
+                disabled={role !== "GM"}
+                onClick={() => handleSelectPeriodDirect(idx)}
+                sx={{
+                  minWidth: 0,
+                  py: 0.35,
+                  borderRadius: 99,
+                  fontSize: 11,
+                  fontWeight: active ? 900 : 700,
+                  bgcolor: active ? p.accent : "transparent",
+                  color: active ? "#0f172a" : "rgba(255,255,255,0.68)",
+                  "&.Mui-disabled": {
+                    color: active ? "#0f172a" : "rgba(255,255,255,0.5)",
+                    bgcolor: active ? p.accent : "transparent",
+                  },
+                  "&:hover": {
+                    bgcolor: active ? p.accent : "rgba(255,255,255,0.1)",
+                    color: active ? "#0f172a" : "white",
+                  },
+                }}
+              >
+                {p.label}
+              </Button>
+            );
+          })}
+        </Box>
+
+        {/* Day stepper + Weather + Advance buttons */}
         <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" useFlexGap spacing={1}>
           <Stack direction="row" alignItems="center" spacing={0.75}>
-            {/* Editable day stepper */}
             <Stack
               direction="row"
               alignItems="center"
@@ -254,19 +304,19 @@ export function TimeCommandModal() {
 
             <Chip
               size="small"
-              label={period.label}
-              onClick={() => role === "GM" && handleAdvance(240, 0, true)}
-              sx={{ bgcolor: "rgba(0,0,0,0.38)", color: period.accent, fontWeight: 900, fontSize: 12 }}
-            />
-            <Chip
-              size="small"
               label={WEATHER_OPTIONS[state.weatherIndex]}
               onClick={() => {
                 if (role !== "GM") return;
                 playClickSound();
                 commit({ ...state, weatherIndex: (state.weatherIndex + 1) % WEATHER_OPTIONS.length });
               }}
-              sx={{ bgcolor: "rgba(0,0,0,0.38)", color: "#fcd34d", fontWeight: 900, fontSize: 12 }}
+              sx={{
+                bgcolor: "rgba(0,0,0,0.38)",
+                color: "#fcd34d",
+                fontWeight: 900,
+                fontSize: 12,
+                "&:hover": role === "GM" ? { bgcolor: "rgba(0,0,0,0.58)" } : {},
+              }}
             />
           </Stack>
 
@@ -328,7 +378,7 @@ export function TimeCommandModal() {
                 <Typography sx={{ fontSize: 11, fontWeight: "bold", fontFamily: "monospace", px: 0.4 }}>{deadlineDays}d</Typography>
                 <Button size="small" onClick={() => setDeadlineDays((v) => v + 1)} sx={{ minWidth: 22, p: 0, color: "white" }}>+</Button>
               </Stack>
-              <IconButton size="small" onClick={handleAddDeadline} sx={{ bgcolor: "#fb7185", color: "#0f172a" }}>
+              <IconButton size="small" onClick={handleAddDeadline} sx={{ bgcolor: "#fb7185", color: "#0f172a", "&:hover": { bgcolor: "#fda4af" } }}>
                 <AddRoundedIcon fontSize="small" />
               </IconButton>
             </Stack>
@@ -406,7 +456,14 @@ export function TimeCommandModal() {
                     size="small"
                     label={`+ ${p.name}`}
                     onClick={() => handleAddTimer(p.name, p.min)}
-                    sx={{ height: 22, bgcolor: "rgba(255,255,255,0.08)", color: "#e2e8f0", fontSize: 10, fontWeight: "bold" }}
+                    sx={{
+                      height: 22,
+                      bgcolor: "rgba(255,255,255,0.08)",
+                      color: "#e2e8f0",
+                      fontSize: 10,
+                      fontWeight: "bold",
+                      "&:hover": { bgcolor: "rgba(255,255,255,0.16)" },
+                    }}
                   />
                 ))}
               </Stack>
@@ -430,7 +487,7 @@ export function TimeCommandModal() {
                     handleAddTimer(timerName, timerMin);
                     setTimerName("");
                   }}
-                  sx={{ bgcolor: "#bb99ff", color: "#0f172a" }}
+                  sx={{ bgcolor: "#bb99ff", color: "#0f172a", "&:hover": { bgcolor: "#c9adff" } }}
                 >
                   <AddRoundedIcon fontSize="small" />
                 </IconButton>

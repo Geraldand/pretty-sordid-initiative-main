@@ -13,7 +13,9 @@ import CloseIcon from "@mui/icons-material/Close";
 import MoreVertRoundedIcon from "@mui/icons-material/MoreVertRounded";
 import GroupsRoundedIcon from "@mui/icons-material/GroupsRounded";
 import UndoRoundedIcon from "@mui/icons-material/UndoRounded";
-import LensBlurRoundedIcon from "@mui/icons-material/LensBlurRounded";
+import BackupRoundedIcon from "@mui/icons-material/BackupRounded";
+import PersonRemoveRoundedIcon from "@mui/icons-material/PersonRemoveRounded";
+import HourglassBottomRoundedIcon from "@mui/icons-material/HourglassBottomRounded";
 
 import Stack from "@mui/material/Stack";
 import IconButton from "@mui/material/IconButton";
@@ -65,6 +67,7 @@ import {
   CharacterSheetSnapshot,
   TurnEconomyState,
   DEFAULT_TURN_ECONOMY,
+  advanceTimeOnAllTokenStatuses,
   rollD20WithBonus,
 } from "../helpers/characterSheetBridge";
 import {
@@ -72,38 +75,30 @@ import {
   RoomCollabState,
   parseCollabState,
   saveCollabState,
+  openCenteredSubModal,
 } from "../helpers/roomCollabStore";
+import {
+  COMBAT_EVENTS_META_KEY,
+  CombatEventEntry,
+  TurnSnapshot,
+  buildUnifiedEntries,
+  stepCombatTurnFromScene,
+  saveManualTokenOrder,
+} from "../helpers/turnEngine";
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
 import { EnvIcon } from "../components/EnvIcon";
+import { BACKUP_MODAL_ID } from "../modals/BackupModal";
 import {
   getSoundMuted,
   setSoundMuted,
+  getSoundVolume,
+  setSoundVolume,
   playClickSound,
   playTurnSound,
   unlockTurnAudio,
 } from "../helpers/sound";
 
-const COMBAT_EVENTS_META_KEY = getPluginId("combatEvents");
 const CUSTOM_STATUSES_KEY = getPluginId("customStatuses");
-
-interface CombatEventEntry {
-  id: string;
-  name: string;
-  count: number;
-  duration: number;
-  active: boolean;
-  lastActiveTime?: number;
-}
-
-interface TurnSnapshot {
-  roundCount: number;
-  events: CombatEventEntry[];
-  tokens: Array<{
-    id: string;
-    active: boolean;
-    statuses: TokenStatus[];
-  }>;
-}
 
 interface InitiativeMetaShape {
   count: string;
@@ -148,6 +143,7 @@ export function InitiativeTracker({
 
   const [autoFollow, setAutoFollow] = useState<boolean>(() => getCameraAutoFollow());
   const [muted, setMuted] = useState<boolean>(() => getSoundMuted());
+  const [volume, setVolume] = useState<number>(() => getSoundVolume());
   const [groupRollMode, setGroupRollMode] = useState<boolean>(false);
   const [menuAnchorEl, setMenuAnchorEl] = useState<HTMLElement | null>(null);
   const [eventModalOpen, setEventModalOpen] = useState<boolean>(false);
@@ -157,9 +153,14 @@ export function InitiativeTracker({
   const [confirmClear, setConfirmClear] = useState(false);
   const [undoStack, setUndoStack] = useState<TurnSnapshot[]>([]);
 
+  // Drag reorder state for GM manual initiative ordering
+  const [draggedTokenId, setDraggedTokenId] = useState<string | null>(null);
+  const [dragOverTokenId, setDragOverTokenId] = useState<string | null>(null);
+
   const selection = useSelection();
   const prevHashRef = useRef<string>("");
   const tipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const itemsDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
@@ -187,8 +188,9 @@ export function InitiativeTracker({
     return OBR.room.onMetadataChange(handleRoomMetadataChange);
   }, []);
 
+  // Parse scene items with 120ms debounce so rapid map dragging stays smooth
   useEffect(() => {
-    const handleItemsChange = async (items: Item[]) => {
+    const processItems = (items: Item[]) => {
       const combatList: InitiativeItem[] = [];
       const partyCandidates: Array<{ entry: InitiativeItem; isPlayerCat: boolean }> = [];
       const nextSheets: Record<string, CharacterSheetSnapshot> = {};
@@ -218,7 +220,6 @@ export function InitiativeTracker({
           if (metadata.active) currentActiveItem = item;
         }
 
-        // Daily mode strictly collects the adventuring party from character sheet category
         if (isCharOrMount) {
           const rawMeta = (item.metadata || {}) as Record<string, any>;
           if (Object.keys(rawMeta).some((k) => k.startsWith("eu.armindo.embers"))) continue;
@@ -275,37 +276,40 @@ export function InitiativeTracker({
       setSheetMap(nextSheets);
     };
 
-    OBR.scene.items.getItems().then(handleItemsChange);
-    return OBR.scene.items.onChange(handleItemsChange);
+    OBR.scene.items.getItems().then(processItems);
+    const unsub = OBR.scene.items.onChange((items) => {
+      if (itemsDebounceRef.current) clearTimeout(itemsDebounceRef.current);
+      itemsDebounceRef.current = setTimeout(() => processItems(items), 120);
+    });
+
+    return () => {
+      unsub();
+      if (itemsDebounceRef.current) clearTimeout(itemsDebounceRef.current);
+    };
   }, [role]);
 
   const order = useOrder();
   const sortedTokens = sortFromOrder(initiativeItems, order);
+  const unifiedEntries = buildUnifiedEntries(sortedTokens, combatEvents, sortAscending);
 
-  type UnifiedEntry =
-    | { kind: "token"; countNum: number; token: InitiativeItem }
-    | { kind: "event"; countNum: number; event: CombatEventEntry };
+  // Identify active entry and next on-deck token for player prep highlight
+  const activeEntryIdx = unifiedEntries.findIndex((e) =>
+    e.kind === "token" ? e.token.active : e.event.active
+  );
+  const activeEntryKey =
+    activeEntryIdx !== -1
+      ? unifiedEntries[activeEntryIdx].kind === "token"
+        ? `tok-${(unifiedEntries[activeEntryIdx] as any).token.id}`
+        : `evt-${(unifiedEntries[activeEntryIdx] as any).event.id}`
+      : null;
 
-  const unifiedEntries: UnifiedEntry[] = [
-    ...sortedTokens.map((token) => ({
-      kind: "token" as const,
-      countNum: parseFloat(token.count) || 0,
-      token,
-    })),
-    ...combatEvents.map((event) => ({
-      kind: "event" as const,
-      countNum: event.count,
-      event,
-    })),
-  ].sort((a, b) => (sortAscending ? a.countNum - b.countNum : b.countNum - a.countNum));
-
-  // Automatically scroll sidebar so active turn stays centered in view
-  const activeEntryKey = (() => {
-    const active = unifiedEntries.find((e) =>
-      e.kind === "token" ? e.token.active : e.event.active
-    );
-    if (!active) return null;
-    return active.kind === "token" ? `tok-${active.token.id}` : `evt-${active.event.id}`;
+  const onDeckTokenId = (() => {
+    if (activeEntryIdx === -1 || unifiedEntries.length < 2) return null;
+    for (let step = 1; step < unifiedEntries.length; step++) {
+      const candidate = unifiedEntries[(activeEntryIdx + step) % unifiedEntries.length];
+      if (candidate.kind === "token") return candidate.token.id;
+    }
+    return null;
   })();
 
   useEffect(() => {
@@ -377,7 +381,35 @@ export function InitiativeTracker({
     OBR.notification.show(`已將 ${targets.length} 個單位擲先攻並加入清單`, "SUCCESS").catch(() => {});
   }
 
-  function handleClearInitiative() {
+  // One-click remove downed non-party enemies from combat list
+  async function handleRemoveDownedEnemies() {
+    if (role !== "GM") return;
+    playClickSound();
+    const downedEnemyIds = sortedTokens
+      .filter((t) => {
+        const snap = sheetMap[t.id];
+        if (!snap?.hasSheet || snap.maxHp <= 0) return false;
+        const isParty = snap.sheetPermission === "edit" || snap.sheetCategory === "player";
+        return !isParty && snap.hp <= 0;
+      })
+      .map((t) => t.id);
+
+    setMenuAnchorEl(null);
+    if (downedEnemyIds.length === 0) {
+      OBR.notification.show("目前先攻列中沒有血量歸零的敵人", "INFO").catch(() => {});
+      return;
+    }
+
+    await OBR.scene.items.updateItems(downedEnemyIds, (items) => {
+      for (const i of items) {
+        delete i.metadata[getPluginId("metadata")];
+      }
+    });
+    OBR.notification.show(`已移出 ${downedEnemyIds.length} 個倒下敵人`, "SUCCESS").catch(() => {});
+  }
+
+  // End combat, preserve long-term statuses, and seamlessly advance world clock minutes
+  async function handleClearInitiative() {
     if (role === "PLAYER") return;
     playClickSound();
     if (!confirmClear) {
@@ -386,106 +418,123 @@ export function InitiativeTracker({
       return;
     }
 
-    OBR.scene.items.getItems().then((items) => {
-      const updates = items.filter((i) => i.metadata[getPluginId("metadata")]);
-      OBR.scene.items.updateItems(updates, (itemsToUpdate) => {
-        for (const i of itemsToUpdate) {
-          const meta = i.metadata[getPluginId("metadata")] as any;
-          const preservedStatuses: TokenStatus[] = Array.isArray(meta?.statuses)
-            ? meta.statuses
-                .filter((s: TokenStatus) => s.duration < 0 || s.unit === "minute")
-                .map(cleanTokenStatus)
-            : [];
-          if (preservedStatuses.length > 0) {
-            i.metadata[getPluginId("metadata")] = { statuses: preservedStatuses };
-          } else {
-            delete i.metadata[getPluginId("metadata")];
-          }
+    const combatMinutes = roundCount > 1 ? Math.max(1, Math.ceil((roundCount * 6) / 60)) : 0;
+
+    const items = await OBR.scene.items.getItems();
+    const updates = items.filter((i) => i.metadata[getPluginId("metadata")]);
+    await OBR.scene.items.updateItems(updates, (itemsToUpdate) => {
+      for (const i of itemsToUpdate) {
+        const meta = i.metadata[getPluginId("metadata")] as any;
+        const preservedStatuses: TokenStatus[] = Array.isArray(meta?.statuses)
+          ? meta.statuses
+              .filter((s: TokenStatus) => s.duration < 0 || s.unit === "minute")
+              .map(cleanTokenStatus)
+          : [];
+        if (preservedStatuses.length > 0) {
+          i.metadata[getPluginId("metadata")] = { statuses: preservedStatuses };
+        } else {
+          delete i.metadata[getPluginId("metadata")];
         }
-      });
+      }
     });
-    saveCombatEvents([]);
+
+    if (combatMinutes > 0) {
+      const nextTimers = collabState.timers.map((t) => ({
+        ...t,
+        remainingMin: Math.max(0, t.remainingMin - combatMinutes),
+      }));
+      const nextCollab: RoomCollabState = {
+        ...collabState,
+        elapsedMinutes: collabState.elapsedMinutes + combatMinutes,
+        timers: nextTimers,
+      };
+      setCollabState(nextCollab);
+      await saveCollabState(nextCollab);
+      await advanceTimeOnAllTokenStatuses(combatMinutes);
+    }
+
+    await saveCombatEvents([]);
     updateRoundCount(1, setRoundCount);
     removeLabel();
     setUndoStack([]);
     setConfirmClear(false);
     setMenuAnchorEl(null);
-    OBR.notification.show(`戰鬥結束，共進行 ${roundCount} 輪，已保留長效狀態`, "INFO").catch(() => {});
+    OBR.notification
+      .show(
+        combatMinutes > 0
+          ? `戰鬥結束，共 ${roundCount} 輪，已保留長效狀態並推進 ${combatMinutes} 分鐘`
+          : `戰鬥結束，已保留長效狀態`,
+        "INFO"
+      )
+      .catch(() => {});
   }
 
-  function applyTurnTransition(targetIndex: number, shouldDecrement: boolean) {
-    if (unifiedEntries.length === 0) return;
+  async function handleDirectionClick(next = true) {
+    if (role === "PLAYER" || unifiedEntries.length === 0) return;
+    playClickSound();
+    const snap = await stepCombatTurnFromScene(next, setRoundCount);
+    if (snap) {
+      setUndoStack((prev) => [...prev.slice(-2), snap]);
+    }
+  }
 
-    // Record pre-transition snapshot so accidental turn skips can be undone
-    const snapshot: TurnSnapshot = {
-      roundCount,
-      events: combatEvents.map((e) => ({ ...e })),
-      tokens: sortedTokens.map((t) => ({
-        id: t.id,
-        active: t.active,
-        statuses: (t.statuses || []).map((s) => ({ ...s })),
-      })),
-    };
-    setUndoStack((prev) => [...prev.slice(-2), snapshot]);
-
-    const safeIdx = ((targetIndex % unifiedEntries.length) + unifiedEntries.length) % unifiedEntries.length;
-    const target = unifiedEntries[safeIdx];
+  async function handleJumpToFirst() {
+    if (role === "PLAYER" || unifiedEntries.length === 0) return;
+    const first = unifiedEntries[0];
     const now = Date.now();
+    const activeTokenId = first.kind === "token" ? first.token.id : null;
 
-    const nextEvents = combatEvents
-      .map((ev) => {
-        const nextDur = shouldDecrement && ev.duration > 0 ? ev.duration - 1 : ev.duration;
-        const isNowActive = target.kind === "event" && target.event.id === ev.id;
-        const updated: CombatEventEntry = {
-          id: ev.id,
-          name: ev.name,
-          count: ev.count,
-          duration: nextDur,
-          active: isNowActive,
-        };
-        if (isNowActive) {
-          updated.lastActiveTime = now;
-        } else if (ev.lastActiveTime !== undefined) {
-          updated.lastActiveTime = ev.lastActiveTime;
-        }
-        return updated;
-      })
-      .filter((ev) => ev.duration !== 0);
-
-    saveCombatEvents(nextEvents);
-
-    const activeTokenId = target.kind === "token" ? target.token.id : null;
     if (activeTokenId) {
-      if (selectActiveItem === 1 && role === "GM") selectItem(activeTokenId);
+      if (selectActiveItem === 1) selectItem(activeTokenId);
       if (selectActiveItem === 2) labelItem(activeTokenId);
     }
 
-    OBR.scene.items.updateItems(
-      sortedTokens.map((t) => t.id),
-      (items) => {
-        for (const item of items) {
-          const metadata = item.metadata[getPluginId("metadata")];
-          if (isMetadata(metadata)) {
-            const isNowActive = item.id === activeTokenId;
-            metadata.active = isNowActive;
-            if (isNowActive) {
-              metadata.lastActiveTime = now;
-              metadata.turnEconomy = { ...DEFAULT_TURN_ECONOMY };
-            }
-            if (shouldDecrement && Array.isArray(metadata.statuses)) {
-              metadata.statuses = metadata.statuses
-                .map((status) =>
-                  (status.unit || "round") === "round" && status.duration > 0
-                    ? { ...status, duration: status.duration - 1 }
-                    : status
-                )
-                .filter((status) => status.duration !== 0)
-                .map(cleanTokenStatus);
+    const nextEvents = combatEvents.map((ev) => {
+      const isNowActive = first.kind === "event" && first.event.id === ev.id;
+      const updated: CombatEventEntry = {
+        id: ev.id,
+        name: ev.name,
+        count: ev.count,
+        duration: ev.duration,
+        active: isNowActive,
+      };
+      if (isNowActive) updated.lastActiveTime = now;
+      else if (ev.lastActiveTime !== undefined) updated.lastActiveTime = ev.lastActiveTime;
+      return updated;
+    });
+    await saveCombatEvents(nextEvents);
+
+    if (sortedTokens.length > 0) {
+      await OBR.scene.items.updateItems(
+        sortedTokens.map((t) => t.id),
+        (items) => {
+          for (const item of items) {
+            const metadata = item.metadata[getPluginId("metadata")];
+            if (isMetadata(metadata)) {
+              const isNowActive = item.id === activeTokenId;
+              metadata.active = isNowActive;
+              if (isNowActive) {
+                metadata.lastActiveTime = now;
+                metadata.turnEconomy = { ...DEFAULT_TURN_ECONOMY };
+              }
             }
           }
         }
-      }
-    );
+      );
+    }
+  }
+
+  function handleResetInitiative() {
+    if (role === "PLAYER") return;
+    playClickSound();
+    handleJumpToFirst();
+  }
+
+  function handleSortClick() {
+    if (role === "PLAYER") return;
+    playClickSound();
+    sortList(initiativeItems, sortAscending);
+    handleJumpToFirst();
   }
 
   async function handleUndoTurnTransition() {
@@ -518,59 +567,28 @@ export function InitiativeTracker({
     OBR.notification.show(`已復原至第 ${snap.roundCount} 輪前一步狀態`, "INFO").catch(() => {});
   }
 
-  async function handleToggleMapBadges() {
+  async function handleToggleStatusTickMode() {
     if (role !== "GM") return;
     playClickSound();
     const nextState: RoomCollabState = {
       ...collabState,
-      showMapBadges: !collabState.showMapBadges,
+      perTurnStatusTick: !collabState.perTurnStatusTick,
     };
     setCollabState(nextState);
     await saveCollabState(nextState);
   }
 
-  function handleResetInitiative() {
-    if (role === "PLAYER") return;
+  async function handleDropReorderTokens(fromId: string, toId: string) {
+    if (role !== "GM" || fromId === toId) return;
+    const ids = sortedTokens.map((t) => t.id);
+    const fromIdx = ids.indexOf(fromId);
+    const toIdx = ids.indexOf(toId);
+    if (fromIdx === -1 || toIdx === -1) return;
     playClickSound();
-    applyTurnTransition(0, false);
-  }
-
-  function handleSortClick() {
-    if (role === "PLAYER") return;
-    playClickSound();
-    sortList(initiativeItems, sortAscending);
-    applyTurnTransition(0, false);
-  }
-
-  function handleDirectionClick(next = true) {
-    if (role === "PLAYER" || unifiedEntries.length === 0) return;
-    playClickSound();
-    const curIndex = unifiedEntries.findIndex((entry) =>
-      entry.kind === "token" ? entry.token.active : entry.event.active
-    );
-    let newIndex = (curIndex === -1 ? 0 : curIndex) + (next ? 1 : -1);
-    let shouldDecrement = false;
-
-    if (newIndex < 0) {
-      newIndex = unifiedEntries.length - 1;
-      if (roundCount > 1 && advancedControls && displayRound) {
-        const nextRound = roundCount - 1;
-        updateRoundCount(nextRound, setRoundCount);
-        broadcastRoundChangeEventMessage(nextRound);
-      }
-    } else if (newIndex >= unifiedEntries.length) {
-      newIndex = 0;
-      shouldDecrement = true;
-      if (advancedControls && displayRound) {
-        const nextRound = roundCount + 1;
-        updateRoundCount(nextRound, setRoundCount);
-        broadcastRoundChangeEventMessage(nextRound);
-      } else {
-        broadcastRoundChangeEventMessage(null);
-      }
-    }
-
-    applyTurnTransition(newIndex, shouldDecrement);
+    const nextIds = [...ids];
+    const [moved] = nextIds.splice(fromIdx, 1);
+    nextIds.splice(toIdx, 0, moved);
+    await saveManualTokenOrder(nextIds);
   }
 
   function handleInitiativeCountChange(id: string, newCount: string) {
@@ -585,7 +603,19 @@ export function InitiativeTracker({
       }
     });
   }
-
+  async function handleInitiativeCountCommit(id: string, finalCount: string) {
+    if (role === "PLAYER") return;
+    const newVal = parseFloat(finalCount) || 0;
+    const others = sortedTokens.filter((t) => t.id !== id);
+    const insertIdx = others.findIndex((t) => {
+      const otherVal = parseFloat(t.count) || 0;
+      return sortAscending ? otherVal > newVal : otherVal < newVal;
+    });
+    const nextIds = others.map((t) => t.id);
+    if (insertIdx === -1) nextIds.push(id);
+    else nextIds.splice(insertIdx, 0, id);
+    await saveManualTokenOrder(nextIds);
+  }
   function handleAddCombatEvent() {
     if (role !== "GM" || !eventNameDraft.trim()) return;
     playClickSound();
@@ -702,7 +732,7 @@ export function InitiativeTracker({
 
               <SettingsButton />
 
-              <FloatingHoverCard cardWidth={120} content="排序並回到首位">
+              <FloatingHoverCard cardWidth={120} content="依先攻排序並回到首位">
                 <IconButton size="small" onClick={handleSortClick} sx={{ "&:hover": { bgcolor: "rgba(255,255,255,0.1)" } }}>
                   <Icon>
                     {sortAscending ? (
@@ -810,17 +840,17 @@ export function InitiativeTracker({
         transformOrigin={{ vertical: "top", horizontal: "right" }}
         PaperProps={{
           sx: {
-            bgcolor: "#25293e",
-            color: "white",
+            bgcolor: themeIsDark ? "#25293e" : "#ffffff",
+            color: themeIsDark ? "white" : "#0f172a",
             borderRadius: 3,
-            border: "1px solid rgba(255,255,255,0.12)",
-            p: 0.75,
-            minWidth: 185,
+            border: themeIsDark ? "1px solid rgba(255,255,255,0.12)" : "1px solid rgba(15,23,42,0.12)",
+            p: 1,
+            minWidth: 225,
             boxShadow: 12,
           },
         }}
       >
-        <Stack spacing={0.4}>
+        <Stack spacing={0.5}>
           <Button
             size="small"
             fullWidth
@@ -836,34 +866,61 @@ export function InitiativeTracker({
               borderRadius: 2,
               fontSize: 12,
               fontWeight: "bold",
-              color: autoFollow ? "#bb99ff" : "rgba(255,255,255,0.55)",
-              "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+              color: autoFollow ? "#bb99ff" : themeIsDark ? "rgba(255,255,255,0.55)" : "rgba(15,23,42,0.55)",
+              "&:hover": { bgcolor: themeIsDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.06)" },
             }}
           >
             鏡頭跟隨：{autoFollow ? "開" : "關"}
           </Button>
 
-          <Button
-            size="small"
-            fullWidth
-            startIcon={muted ? <VolumeOffRoundedIcon fontSize="small" /> : <VolumeUpRoundedIcon fontSize="small" />}
-            onClick={() => {
-              const next = !muted;
-              setMuted(next);
-              setSoundMuted(next);
-              if (!next) playClickSound();
-            }}
+          {/* Compact independent volume slider */}
+          <Stack
+            direction="row"
+            alignItems="center"
+            spacing={0.75}
             sx={{
-              justifyContent: "flex-start",
+              px: 1,
+              py: 0.4,
               borderRadius: 2,
-              fontSize: 12,
-              fontWeight: "bold",
-              color: muted ? "rgba(255,255,255,0.55)" : "#7dd3fc",
-              "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+              bgcolor: themeIsDark ? "rgba(0,0,0,0.2)" : "rgba(15,23,42,0.04)",
             }}
           >
-            介面音效：{muted ? "靜音" : "開啟"}
-          </Button>
+            <IconButton
+              size="small"
+              onClick={() => {
+                const nextMuted = !muted;
+                setMuted(nextMuted);
+                setSoundMuted(nextMuted);
+                if (!nextMuted && volume <= 0) {
+                  setVolume(0.7);
+                  setSoundVolume(0.7);
+                }
+                if (!nextMuted) playClickSound();
+              }}
+              sx={{ p: 0.25, color: muted ? "rgba(148,163,184,0.6)" : "#38bdf8" }}
+            >
+              {muted ? <VolumeOffRoundedIcon fontSize="small" /> : <VolumeUpRoundedIcon fontSize="small" />}
+            </IconButton>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              value={muted ? 0 : volume}
+              onChange={(e) => {
+                const nextVal = parseFloat(e.target.value);
+                setVolume(nextVal);
+                setSoundVolume(nextVal);
+                setMuted(nextVal <= 0);
+                setSoundMuted(nextVal <= 0);
+              }}
+              onMouseUp={() => playClickSound()}
+              className="flex-1 accent-[#bb99ff] cursor-pointer h-1"
+            />
+            <Typography sx={{ fontSize: 10, fontFamily: "monospace", fontWeight: "bold", width: 28, textAlign: "right" }}>
+              {muted ? "0%" : `${Math.round(volume * 100)}%`}
+            </Typography>
+          </Stack>
 
           <Button
             size="small"
@@ -875,8 +932,8 @@ export function InitiativeTracker({
               borderRadius: 2,
               fontSize: 12,
               fontWeight: "bold",
-              color: "#fcd34d",
-              "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+              color: themeIsDark ? "#fcd34d" : "#d97706",
+              "&:hover": { bgcolor: themeIsDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.06)" },
             }}
           >
             冒險小提示
@@ -884,22 +941,23 @@ export function InitiativeTracker({
 
           {role === "GM" && (
             <>
-              <Divider sx={{ borderColor: "rgba(255,255,255,0.08)", my: 0.4 }} />
+              <Divider sx={{ borderColor: themeIsDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.1)", my: 0.4 }} />
+
               <Button
                 size="small"
                 fullWidth
-                startIcon={<LensBlurRoundedIcon fontSize="small" />}
-                onClick={handleToggleMapBadges}
+                startIcon={<HourglassBottomRoundedIcon fontSize="small" />}
+                onClick={handleToggleStatusTickMode}
                 sx={{
                   justifyContent: "flex-start",
                   borderRadius: 2,
                   fontSize: 12,
                   fontWeight: "bold",
-                  color: collabState.showMapBadges ? "#34d399" : "rgba(255,255,255,0.68)",
-                  "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+                  color: collabState.perTurnStatusTick ? "#34d399" : "#93c5fd",
+                  "&:hover": { bgcolor: themeIsDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.06)" },
                 }}
               >
-                地圖狀態圓點：{collabState.showMapBadges ? "開" : "關"}
+                狀態扣除：{collabState.perTurnStatusTick ? "個人回合結束" : "整輪結束"}
               </Button>
 
               <Button
@@ -915,12 +973,52 @@ export function InitiativeTracker({
                   borderRadius: 2,
                   fontSize: 12,
                   fontWeight: "bold",
-                  color: groupRollMode ? "#fcd34d" : "rgba(255,255,255,0.78)",
-                  "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+                  color: groupRollMode ? "#fcd34d" : themeIsDark ? "rgba(255,255,255,0.78)" : "#334155",
+                  "&:hover": { bgcolor: themeIsDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.06)" },
                 }}
               >
                 批次模式：{groupRollMode ? "同組共用" : "各自擲骰"}
               </Button>
+
+              <Button
+                size="small"
+                fullWidth
+                startIcon={<PersonRemoveRoundedIcon fontSize="small" />}
+                onClick={handleRemoveDownedEnemies}
+                sx={{
+                  justifyContent: "flex-start",
+                  borderRadius: 2,
+                  fontSize: 12,
+                  fontWeight: "bold",
+                  color: "#fb923c",
+                  "&:hover": { bgcolor: themeIsDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.06)" },
+                }}
+              >
+                移出已倒下敵人
+              </Button>
+
+              <Button
+                size="small"
+                fullWidth
+                startIcon={<BackupRoundedIcon fontSize="small" />}
+                onClick={() => {
+                  playClickSound();
+                  setMenuAnchorEl(null);
+                  openCenteredSubModal(BACKUP_MODAL_ID, "backup=true", 540, 520);
+                }}
+                sx={{
+                  justifyContent: "flex-start",
+                  borderRadius: 2,
+                  fontSize: 12,
+                  fontWeight: "bold",
+                  color: "#38bdf8",
+                  "&:hover": { bgcolor: themeIsDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.06)" },
+                }}
+              >
+                備份與還原中心
+              </Button>
+
+              <Divider sx={{ borderColor: themeIsDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.1)", my: 0.4 }} />
 
               <Button
                 size="small"
@@ -944,7 +1042,7 @@ export function InitiativeTracker({
         </Stack>
       </Popover>
 
-      {/* Auto-scrolling character list */}
+      {/* Auto-scrolling and drag-sortable character list */}
       <Box sx={{ flex: 1, overflowY: "auto", pt: 0.9 }}>
         <HeightMonitor
           onChange={(height) => {
@@ -1039,11 +1137,43 @@ export function InitiativeTracker({
 
                 const item = entry.token;
                 const rowKey = `tok-${item.id}`;
+                const isMeOnDeck = Boolean(boundTokenId && boundTokenId === item.id && onDeckTokenId === item.id);
+
                 return (
                   <div
                     key={rowKey}
                     ref={(el) => {
                       rowRefs.current[rowKey] = el;
+                    }}
+                    draggable={role === "GM"}
+                    onDragStart={(e) => {
+                      if (role !== "GM") return;
+                      setDraggedTokenId(item.id);
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("text/plain", item.id);
+                    }}
+                    onDragOver={(e) => {
+                      if (role !== "GM" || !draggedTokenId) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      if (dragOverTokenId !== item.id) setDragOverTokenId(item.id);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverTokenId === item.id) setDragOverTokenId(null);
+                    }}
+                    onDrop={(e) => {
+                      if (role !== "GM") return;
+                      e.preventDefault();
+                      const fromId = draggedTokenId;
+                      setDraggedTokenId(null);
+                      setDragOverTokenId(null);
+                      if (fromId && fromId !== item.id) {
+                        handleDropReorderTokens(fromId, item.id);
+                      }
+                    }}
+                    onDragEnd={() => {
+                      setDraggedTokenId(null);
+                      setDragOverTokenId(null);
                     }}
                   >
                     <InitiativeListItem
@@ -1051,7 +1181,11 @@ export function InitiativeTracker({
                       sheetInfo={sheetMap[item.id]}
                       customStatuses={customStatuses}
                       isBoundCharacter={boundTokenId === item.id}
+                      isOnDeck={isMeOnDeck}
+                      isDragging={draggedTokenId === item.id}
+                      isDropTarget={dragOverTokenId === item.id && draggedTokenId !== null && draggedTokenId !== item.id}
                       onCountChange={(newCount) => handleInitiativeCountChange(item.id, newCount)}
+                      onCountCommit={(finalCount) => handleInitiativeCountCommit(item.id, finalCount)}
                       showHidden={role === "GM"}
                       selected={selection.includes(item.id)}
                       role={role}

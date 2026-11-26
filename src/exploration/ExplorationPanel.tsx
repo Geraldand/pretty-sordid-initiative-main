@@ -12,23 +12,6 @@ import TheatersRoundedIcon from "@mui/icons-material/TheatersRounded";
 import AccessTimeRoundedIcon from "@mui/icons-material/AccessTimeRounded";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import RadioButtonUncheckedRoundedIcon from "@mui/icons-material/RadioButtonUncheckedRounded";
-import WbTwilightRoundedIcon from "@mui/icons-material/WbTwilightRounded";
-import DarkModeRoundedIcon from "@mui/icons-material/DarkModeRounded";
-import CloudQueueRoundedIcon from "@mui/icons-material/CloudQueueRounded";
-import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
-import AcUnitRoundedIcon from "@mui/icons-material/AcUnitRounded";
-import WaterRoundedIcon from "@mui/icons-material/WaterRounded";
-import CompressRoundedIcon from "@mui/icons-material/CompressRounded";
-import FilterHdrRoundedIcon from "@mui/icons-material/FilterHdrRounded";
-import AirRoundedIcon from "@mui/icons-material/AirRounded";
-import UmbrellaRoundedIcon from "@mui/icons-material/UmbrellaRounded";
-import SevereColdRoundedIcon from "@mui/icons-material/SevereColdRounded";
-import WhatshotRoundedIcon from "@mui/icons-material/WhatshotRounded";
-import ScienceRoundedIcon from "@mui/icons-material/ScienceRounded";
-import DoNotDisturbAltRoundedIcon from "@mui/icons-material/DoNotDisturbAltRounded";
-import AutoFixHighRoundedIcon from "@mui/icons-material/AutoFixHighRounded";
-import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
-import NightsStayRoundedIcon from "@mui/icons-material/NightsStayRounded";
 import {
   DEFAULT_COLLAB_STATE,
   ENV_RULE_PRESETS,
@@ -48,8 +31,9 @@ import {
   advanceTimeOnAllTokenStatuses,
 } from "../helpers/characterSheetBridge";
 import { TIME_MODAL_ID } from "../modals/TimeCommandModal";
-import { SLIDESHOW_MODAL_ID, loadLocalChapters } from "../helpers/slideshowStore";
+import { SLIDESHOW_MODAL_ID, loadChaptersFromIDB } from "../helpers/slideshowStore";
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
+import { EnvIcon } from "../components/EnvIcon";
 import { playClickSound } from "../helpers/sound";
 
 interface PartyMember {
@@ -66,48 +50,6 @@ const ENV_GROUPS: Array<OfficialEnvPreset["group"]> = [
   "魔法領域",
 ];
 
-function renderEnvIcon(iconKey: string) {
-  switch (iconKey) {
-    case "dim":
-      return <WbTwilightRoundedIcon sx={{ fontSize: 18 }} />;
-    case "dark":
-      return <DarkModeRoundedIcon sx={{ fontSize: 18 }} />;
-    case "fog":
-      return <CloudQueueRoundedIcon sx={{ fontSize: 18 }} />;
-    case "smoke":
-      return <VisibilityOffRoundedIcon sx={{ fontSize: 18 }} />;
-    case "ice":
-      return <AcUnitRoundedIcon sx={{ fontSize: 18 }} />;
-    case "water":
-      return <WaterRoundedIcon sx={{ fontSize: 18 }} />;
-    case "squeeze":
-      return <CompressRoundedIcon sx={{ fontSize: 18 }} />;
-    case "altitude":
-      return <FilterHdrRoundedIcon sx={{ fontSize: 18 }} />;
-    case "wind":
-      return <AirRoundedIcon sx={{ fontSize: 18 }} />;
-    case "rain":
-      return <UmbrellaRoundedIcon sx={{ fontSize: 18 }} />;
-    case "cold":
-      return <SevereColdRoundedIcon sx={{ fontSize: 18 }} />;
-    case "heat":
-      return <WhatshotRoundedIcon sx={{ fontSize: 18 }} />;
-    case "poison":
-      return <ScienceRoundedIcon sx={{ fontSize: 18 }} />;
-    case "antimagic":
-      return <DoNotDisturbAltRoundedIcon sx={{ fontSize: 18 }} />;
-    case "wild":
-      return <AutoFixHighRoundedIcon sx={{ fontSize: 18 }} />;
-    case "holy":
-      return <AutoAwesomeRoundedIcon sx={{ fontSize: 18 }} />;
-    case "unholy":
-      return <NightsStayRoundedIcon sx={{ fontSize: 18 }} />;
-    case "terrain":
-    default:
-      return <TerrainRoundedIcon sx={{ fontSize: 18 }} />;
-  }
-}
-
 export function ExplorationPanel({
   role,
   boundTokenId,
@@ -122,7 +64,7 @@ export function ExplorationPanel({
   const [isResting, setIsResting] = useState(false);
 
   useEffect(() => {
-    setChapterCount(loadLocalChapters(role === "GM").length);
+    loadChaptersFromIDB(role === "GM").then((list) => setChapterCount(list.length));
 
     const apply = (meta: Metadata) => setState(parseCollabState(meta));
     OBR.room.getMetadata().then(apply);
@@ -267,15 +209,18 @@ export function ExplorationPanel({
   const period = TIME_PERIODS[state.timeIndex] || TIME_PERIODS[0];
   const nearestDeadline = state.deadlines.find((d) => d.remainingDays > 0);
   const restType = state.campRest.restType;
+  const readyCount = partyMembers.filter((m) => state.campRest.readyTokenIds.includes(m.id)).length;
+  const allReady = partyMembers.length > 0 && readyCount === partyMembers.length;
+  const readyPct = partyMembers.length > 0 ? Math.round((readyCount / partyMembers.length) * 100) : 0;
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden", px: 1.5, pb: 1.5 }}>
-      {/* Slim dual-shortcut top bar: Time Command + Story Slideshow */}
+      {/* Slim dual-shortcut top bar */}
       <Stack direction="row" spacing={0.75} mb={1} sx={{ flexShrink: 0 }}>
         <Box
           onClick={() => {
             playClickSound();
-            openCenteredSubModal(TIME_MODAL_ID, "time=true", 680, 520);
+            openCenteredSubModal(TIME_MODAL_ID, "time=true", 680, 540);
           }}
           sx={{
             flex: 1,
@@ -314,7 +259,7 @@ export function ExplorationPanel({
             openCenteredSubModal(
               SLIDESHOW_MODAL_ID,
               `slideshow=true&mode=${role === "GM" ? "workshop" : "replay"}`,
-              960,
+              980,
               680
             );
           }}
@@ -335,7 +280,7 @@ export function ExplorationPanel({
         </Button>
       </Stack>
 
-      {/* Clean 2-tab switch: Camp Rest / Official Environments */}
+      {/* Clean 2-tab switch */}
       <Box
         sx={{
           display: "grid",
@@ -387,7 +332,6 @@ export function ExplorationPanel({
         {/* TAB 1: Party Camp & Rest Hub */}
         {subTab === "camp" && (
           <Stack spacing={1.25}>
-            {/* Short / Long rest selector + clock sync toggle */}
             <Box
               sx={{
                 p: 1.25,
@@ -420,6 +364,14 @@ export function ExplorationPanel({
                             : "#34d399"
                           : "rgba(255,255,255,0.06)",
                         color: active ? "#0f172a" : "rgba(255,255,255,0.65)",
+                        "&.Mui-disabled": {
+                          bgcolor: active
+                            ? kind === "long"
+                              ? "#38bdf8"
+                              : "#34d399"
+                            : "rgba(255,255,255,0.05)",
+                          color: active ? "#0f172a" : "rgba(255,255,255,0.45)",
+                        },
                         "&:hover": {
                           bgcolor: active
                             ? kind === "long"
@@ -465,9 +417,33 @@ export function ExplorationPanel({
                   />
                 )}
               </Stack>
+
+              {/* Readiness progress bar */}
+              {partyMembers.length > 0 && (
+                <Box sx={{ mt: 1.1 }}>
+                  <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.4}>
+                    <Typography sx={{ fontSize: 10, fontWeight: "bold", color: allReady ? "#34d399" : "#94a3b8" }}>
+                      {allReady ? "小隊全員已就緒" : "小隊休整就緒進度"}
+                    </Typography>
+                    <Typography sx={{ fontSize: 10, fontFamily: "monospace", fontWeight: "bold", color: allReady ? "#34d399" : "#e2e8f0" }}>
+                      {readyCount} / {partyMembers.length}
+                    </Typography>
+                  </Stack>
+                  <Box sx={{ width: "100%", height: 5, borderRadius: 99, bgcolor: "rgba(0,0,0,0.45)", overflow: "hidden" }}>
+                    <Box
+                      sx={{
+                        width: `${readyPct}%`,
+                        height: "100%",
+                        bgcolor: allReady ? "#34d399" : "#bb99ff",
+                        transition: "width 0.3s ease",
+                      }}
+                    />
+                  </Box>
+                </Box>
+              )}
             </Box>
 
-            {/* Party readiness list */}
+            {/* Party readiness list with hit dice badges */}
             {partyMembers.length === 0 ? (
               <Typography sx={{ textAlign: "center", fontSize: 12, color: "rgba(255,255,255,0.4)", py: 5 }}>
                 場景中尚未偵測到冒險小隊成員
@@ -502,12 +478,15 @@ export function ExplorationPanel({
                           <Typography sx={{ fontSize: 13, fontWeight: "bold", color: "white" }} noWrap>
                             {member.name}
                           </Typography>
-                          <Stack direction="row" spacing={0.75} alignItems="center">
+                          <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
                             {member.snapshot.maxHp > 0 && (
                               <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: "#94a3b8" }}>
                                 HP {member.snapshot.hp}/{member.snapshot.maxHp}
                               </Typography>
                             )}
+                            <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: "#7dd3fc" }}>
+                              骰 {member.snapshot.currentHitDice}/{member.snapshot.level}{member.snapshot.hitDiceType}
+                            </Typography>
                             {member.snapshot.exhaustion > 0 && (
                               <Typography sx={{ fontSize: 10, fontWeight: "bold", color: "#fda4af" }}>
                                 力竭 {member.snapshot.exhaustion}
@@ -548,11 +527,16 @@ export function ExplorationPanel({
                   fontWeight: 900,
                   bgcolor: restType === "long" ? "#38bdf8" : "#34d399",
                   color: "#0f172a",
+                  boxShadow: allReady
+                    ? `0 0 18px ${restType === "long" ? "rgba(56,189,248,0.55)" : "rgba(52,211,153,0.55)"}`
+                    : "none",
                   "&:hover": { bgcolor: restType === "long" ? "#7dd3fc" : "#6ee7b7" },
                 }}
               >
-                {state.campRest.readyTokenIds.length > 0
-                  ? `執行${restType === "long" ? "長休" : "短休"}（套用至已就緒 ${state.campRest.readyTokenIds.length} 人）`
+                {allReady
+                  ? `全員就緒・立即完成${restType === "long" ? "長休" : "短休"}`
+                  : readyCount > 0
+                  ? `執行${restType === "long" ? "長休" : "短休"}（套用至已就緒 ${readyCount} 人）`
                   : `執行全隊${restType === "long" ? "長休" : "短休"}`}
               </Button>
             )}
@@ -670,7 +654,7 @@ export function ExplorationPanel({
                                   : {},
                             }}
                           >
-                            {renderEnvIcon(preset.iconKey)}
+                            <EnvIcon iconKey={preset.iconKey} size={18} />
                             <Typography sx={{ fontSize: 10, fontWeight: "bold", color: active ? color : "#cbd5e1" }} noWrap>
                               {preset.label.slice(0, 4)}
                             </Typography>

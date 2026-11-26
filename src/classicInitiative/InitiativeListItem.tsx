@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useState, useRef } from "react";
 import Stack from "@mui/material/Stack";
 import Input from "@mui/material/Input";
 import CloseIcon from "@mui/icons-material/Close";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
+import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
+import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
 import OBR from "@owlbear-rodeo/sdk";
 import { IconButton, Typography } from "@mui/material";
 import { Box } from "@mui/system";
@@ -21,16 +23,18 @@ import {
 import { openCenteredSubModal } from "../helpers/roomCollabStore";
 import { UNIT_INSPECT_MODAL_ID } from "../modals/UnitInspectModal";
 import { playClickSound } from "../helpers/sound";
-import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
-import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
 
 type InitiativeListItemProps = {
   item: InitiativeItem;
   sheetInfo?: CharacterSheetSnapshot;
   customStatuses?: CustomStatusDef[];
   isBoundCharacter?: boolean;
+  isOnDeck?: boolean;
   isDailyRow?: boolean;
+  isDragging?: boolean;
+  isDropTarget?: boolean;
   onCountChange?: (count: string) => void;
+  onCountCommit?: (count: string) => void;
   showHidden: boolean;
   selected: boolean;
   role: "PLAYER" | "GM";
@@ -41,13 +45,18 @@ export function InitiativeListItem({
   sheetInfo,
   customStatuses = [],
   isBoundCharacter = false,
+  isOnDeck = false,
   isDailyRow = false,
+  isDragging = false,
+  isDropTarget = false,
   onCountChange,
+  onCountCommit,
   showHidden,
   selected,
   role,
 }: InitiativeListItemProps) {
   const [inputHasFocus, setInputHasFocus] = useState(false);
+  const initialCountRef = useRef<string>(item.count);
 
   if (!item.visible && !showHidden) {
     return null;
@@ -86,7 +95,7 @@ export function InitiativeListItem({
     sheetInfo?.hasSheet && sheetInfo.maxHp > 0
       ? getFuzzyHealthStatus(sheetInfo.hp, sheetInfo.maxHp)
       : null;
-  // Determine subtle left faction accent color from character sheet permissions and category
+
   const factionColor =
     sheetInfo?.hasSheet && sheetInfo.sheetPermission === "edit"
       ? "#38bdf8"
@@ -106,14 +115,15 @@ export function InitiativeListItem({
       OBR.notification.show(`${item.name} 已現身於戰場`, "INFO").catch(() => {});
     }
   };
+
   const openUnitInspect = (e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     playClickSound();
     openCenteredSubModal(
       UNIT_INSPECT_MODAL_ID,
       `inspect=true&id=${encodeURIComponent(item.id)}`,
-      440,
-      560
+      460,
+      620
     );
   };
 
@@ -153,22 +163,35 @@ export function InitiativeListItem({
         borderRadius: 3,
         display: "flex",
         alignItems: "center",
-        gap: 1.15,
-        bgcolor: item.active
+        gap: 1.1,
+        bgcolor: isDropTarget
+          ? "rgba(56,189,248,0.2)"
+          : item.active
           ? "rgba(187,153,255,0.16)"
+          : isOnDeck
+          ? "rgba(251,191,36,0.12)"
           : isBoundCharacter
           ? "rgba(56,189,248,0.08)"
           : "rgba(255,255,255,0.04)",
-        border: item.active
+        border: isDropTarget
+          ? "1.5px solid #38bdf8"
+          : item.active
           ? "1.5px solid rgba(187,153,255,0.75)"
+          : isOnDeck
+          ? "1px solid rgba(251,191,36,0.5)"
           : isBoundCharacter
           ? "1px solid rgba(56,189,248,0.35)"
           : "1px solid rgba(255,255,255,0.06)",
-        borderLeft: `3px solid ${item.active ? "#bb99ff" : factionColor}`,
-        boxShadow: item.active ? "0 0 14px rgba(187,153,255,0.2)" : "none",
-        opacity: !item.visible && showHidden ? 0.52 : 1,
-        transition: "all 0.18s",
-        
+        borderLeft: `3px solid ${
+          isDropTarget ? "#38bdf8" : item.active ? "#bb99ff" : isOnDeck ? "#fbbf24" : factionColor
+        }`,
+        boxShadow: isDropTarget
+          ? "0 0 12px rgba(56,189,248,0.35)"
+          : item.active
+          ? "0 0 14px rgba(187,153,255,0.2)"
+          : "none",
+        opacity: isDragging ? 0.4 : !item.visible && showHidden ? 0.52 : 1,
+        transition: "all 0.16s",
       }}
     >
       {/* Avatar with subtle golden halo when carrying Heroic Inspiration */}
@@ -227,9 +250,9 @@ export function InitiativeListItem({
         </IconButton>
       </FloatingHoverCard>
 
-      {/* Clean single-line name */}
+      {/* Single-line name with bound or on-deck tag */}
       <Box sx={{ minWidth: 0, flex: 1 }}>
-        <Stack direction="row" alignItems="center" spacing={0.6}>
+        <Stack direction="row" alignItems="center" spacing={0.5}>
           <Typography
             onClick={handleTurnSwitchOrPan}
             sx={{
@@ -245,7 +268,22 @@ export function InitiativeListItem({
           >
             {item.name}
           </Typography>
-          {isBoundCharacter && (
+          {isOnDeck ? (
+            <Typography
+              sx={{
+                fontSize: 9,
+                fontWeight: 900,
+                px: 0.65,
+                py: 0.1,
+                borderRadius: 99,
+                bgcolor: "rgba(251,191,36,0.22)",
+                color: "#fcd34d",
+                flexShrink: 0,
+              }}
+            >
+              預備
+            </Typography>
+          ) : isBoundCharacter ? (
             <Typography
               sx={{
                 fontSize: 9,
@@ -260,10 +298,11 @@ export function InitiativeListItem({
             >
               我
             </Typography>
-          )}
+          ) : null}
         </Stack>
       </Box>
-{/* DM quick reveal/hide toggle for ambushers */}
+
+      {/* DM quick reveal/hide toggle for ambushers */}
       {role === "GM" && !isDailyRow && (
         <FloatingHoverCard
           cardWidth={135}
@@ -290,6 +329,7 @@ export function InitiativeListItem({
           </IconButton>
         </FloatingHoverCard>
       )}
+
       {/* Portal hover status guide orbs */}
       {guideOrbs.length > 0 ? (
         <FloatingHoverCard
@@ -381,11 +421,23 @@ export function InitiativeListItem({
             sx={{ width: 30 }}
             onFocus={(evt) => {
               setInputHasFocus(true);
+              initialCountRef.current = item.count;
               (evt.target as HTMLInputElement).select();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                (e.target as HTMLInputElement).blur();
+              }
             }}
             onBlur={(e) => {
               setInputHasFocus(false);
-              if (onCountChange && e.target.value.trim() === "") onCountChange("0");
+              const normalized = e.target.value.trim() === "" ? "0" : e.target.value.trim();
+              if (normalized !== item.count && onCountChange) {
+                onCountChange(normalized);
+              }
+              if (normalized !== initialCountRef.current && onCountCommit) {
+                onCountCommit(normalized);
+              }
             }}
             inputProps={{
               sx: {

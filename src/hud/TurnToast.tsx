@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import OBR, { isImage, Metadata } from "@owlbear-rodeo/sdk";
 import BoltRoundedIcon from "@mui/icons-material/BoltRounded";
+import SkipPreviousRoundedIcon from "@mui/icons-material/SkipPreviousRounded";
+import SkipNextRoundedIcon from "@mui/icons-material/SkipNextRounded";
 import { getPluginId } from "../helpers/getPluginId";
 import { isPlainObject } from "../helpers/isPlainObject";
 import { sortFromOrder, useOrder } from "../classicInitiative/sceneOrder";
@@ -9,32 +11,32 @@ import { InitiativeItem, StatusTone, formatStatusDuration } from "../components/
 import { StatusIcon } from "../components/StatusIcon";
 import { extractCharacterSnapshot, CharacterSheetSnapshot } from "../helpers/characterSheetBridge";
 import { getBoundTokenId, openCenteredSubModal } from "../helpers/roomCollabStore";
+import {
+  CombatEventEntry,
+  extractCombatEventsFromSceneMeta,
+  stepCombatTurnFromScene,
+} from "../helpers/turnEngine";
 import { UNIT_INSPECT_MODAL_ID } from "../modals/UnitInspectModal";
 import { playClickSound } from "../helpers/sound";
-
-const COMBAT_EVENTS_META_KEY = getPluginId("combatEvents");
-
-interface CombatEventEntry {
-  id: string;
-  name: string;
-  count: number;
-  duration: number;
-  active: boolean;
-}
 
 function isMetadata(metadata: unknown): metadata is { count: string; active: boolean } {
   return isPlainObject(metadata) && typeof metadata.count === "string" && typeof metadata.active === "boolean";
 }
 
 export function TurnToast() {
+  const [role, setRole] = useState<"GM" | "PLAYER">("PLAYER");
   const [initiativeItems, setInitiativeItems] = useState<InitiativeItem[]>([]);
   const [combatEvents, setCombatEvents] = useState<CombatEventEntry[]>([]);
   const [sheetMap, setSheetMap] = useState<Record<string, CharacterSheetSnapshot>>({});
   const [customStatuses, setCustomStatuses] = useState<CustomStatusDef[]>([]);
   const [hasLoaded, setHasLoaded] = useState(false);
+  const [isStepping, setIsStepping] = useState(false);
   const order = useOrder();
 
   useEffect(() => {
+    OBR.player.getRole().then(setRole);
+    const unsubRole = OBR.player.onChange((p) => setRole(p.role));
+
     const fetchItems = async () => {
       const items = await OBR.scene.items.getItems();
       const list: InitiativeItem[] = [];
@@ -68,8 +70,7 @@ export function TurnToast() {
     const unsubItems = OBR.scene.items.onChange(fetchItems);
 
     const applySceneMeta = (meta: Metadata) => {
-      const evts = meta[COMBAT_EVENTS_META_KEY] as CombatEventEntry[] | undefined;
-      setCombatEvents(Array.isArray(evts) ? evts : []);
+      setCombatEvents(extractCombatEventsFromSceneMeta(meta));
     };
     OBR.scene.getMetadata().then(applySceneMeta);
     const unsubScene = OBR.scene.onMetadataChange(applySceneMeta);
@@ -82,6 +83,7 @@ export function TurnToast() {
     loadRoomData();
 
     return () => {
+      unsubRole();
       unsubItems();
       unsubScene();
     };
@@ -102,15 +104,50 @@ export function TurnToast() {
     openCenteredSubModal(
       UNIT_INSPECT_MODAL_ID,
       `inspect=true&id=${encodeURIComponent(tokenId)}`,
-      440,
-      560
+      460,
+      620
     );
   };
 
-  // Dedicated high-visibility amber alert banner for Lair or Timed Combat Events
+  const handleQuickStep = async (next: boolean) => {
+    if (role !== "GM" || isStepping) return;
+    playClickSound();
+    setIsStepping(true);
+    try {
+      await stepCombatTurnFromScene(next);
+    } finally {
+      setIsStepping(false);
+    }
+  };
+
+  const renderDmStepControls = () =>
+    role === "GM" ? (
+      <div className="flex items-center gap-0.5 pl-2 border-l border-white/10 shrink-0">
+        <button
+          type="button"
+          disabled={isStepping}
+          onClick={() => handleQuickStep(false)}
+          title="上一位"
+          className="w-6 h-6 rounded-lg flex items-center justify-center text-white/65 hover:text-white hover:bg-white/10 transition-colors outline-none"
+        >
+          <SkipPreviousRoundedIcon sx={{ fontSize: 17 }} />
+        </button>
+        <button
+          type="button"
+          disabled={isStepping}
+          onClick={() => handleQuickStep(true)}
+          title="下一位"
+          className="w-6 h-6 rounded-lg flex items-center justify-center text-[#bb99ff] hover:text-[#0f172a] hover:bg-[#bb99ff] transition-colors outline-none"
+        >
+          <SkipNextRoundedIcon sx={{ fontSize: 17 }} />
+        </button>
+      </div>
+    ) : null;
+
+  // Dedicated amber alert banner for active Lair or Timed Combat Events
   if (activeEvent) {
     return (
-      <div className="relative flex h-full w-full items-center justify-between gap-3 overflow-hidden rounded-xl border border-amber-400/60 bg-gradient-to-r from-[#3a2812] via-[#2b2236] to-[#1e2235] px-4 py-2 text-white shadow-2xl">
+      <div className="relative flex h-full w-full items-center justify-between gap-2.5 overflow-hidden rounded-xl border border-amber-400/60 bg-gradient-to-r from-[#3a2812] via-[#2b2236] to-[#1e2235] px-4 py-2 text-white shadow-2xl">
         <div className="flex items-center gap-3 min-w-0 flex-1">
           <div className="w-10 h-10 rounded-full bg-amber-500/25 border border-amber-400/60 flex items-center justify-center text-amber-300 shrink-0 shadow-md">
             <BoltRoundedIcon />
@@ -127,8 +164,10 @@ export function TurnToast() {
         </div>
 
         <span className="px-2.5 py-1 rounded-lg bg-black/35 border border-amber-400/30 text-xs font-mono font-bold text-amber-200 shrink-0">
-          {activeEvent.duration < 0 ? "每輪觸發" : `剩餘 ${activeEvent.duration} 輪`}
+          {activeEvent.duration < 0 ? "每輪" : `剩 ${activeEvent.duration} 輪`}
         </span>
+
+        {renderDmStepControls()}
 
         <button
           type="button"
@@ -154,8 +193,8 @@ export function TurnToast() {
   const sheetConc = currentSheet?.concentratingSpell || null;
   const myBoundTokenId = getBoundTokenId();
   const isMyTurn = Boolean(myBoundTokenId && myBoundTokenId === currentItem.id);
+  const isMeOnDeck = Boolean(myBoundTokenId && nextOne && myBoundTokenId === nextOne.id);
 
-  // Build crisp icon-centric status badges
   const badgeNodes: Array<{
     key: string;
     label: string;
@@ -225,9 +264,11 @@ export function TurnToast() {
 
   return (
     <div
-      className={`relative flex h-full w-full items-center justify-between gap-3 overflow-hidden rounded-xl border px-3.5 py-2 text-white shadow-2xl ${
+      className={`relative flex h-full w-full items-center justify-between gap-2.5 overflow-hidden rounded-xl border px-3 py-2 text-white shadow-2xl ${
         isMyTurn
-          ? "border-sky-400/70 bg-gradient-to-r from-[#1c2f48] via-[#222639] to-[#1e2235]"
+          ? "border-sky-400/75 bg-gradient-to-r from-[#1c2f48] via-[#222639] to-[#1e2235]"
+          : isMeOnDeck
+          ? "border-amber-400/60 bg-gradient-to-r from-[#2c2536] via-[#222639] to-[#1e2235]"
           : "border-white/15 bg-[#1e2235]"
       }`}
     >
@@ -285,24 +326,35 @@ export function TurnToast() {
         </div>
       </button>
 
-      {/* Next two upcoming actors */}
+      {/* Next two upcoming actors with on-deck player highlight */}
       {(nextOne || nextTwo) && (
-        <div className="flex items-center gap-1.5 pl-3 border-l border-white/10 shrink-0">
+        <div className="flex items-center gap-1.5 pl-2.5 border-l border-white/10 shrink-0">
           {nextOne && (
             <button
               type="button"
               onClick={() => handleInspect(nextOne.id)}
-              className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 transition-colors outline-none max-w-[100px]"
+              className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border transition-colors outline-none max-w-[104px] ${
+                isMeOnDeck
+                  ? "bg-amber-500/20 border-amber-400/60 hover:bg-amber-500/30"
+                  : "bg-white/5 border-white/10 hover:bg-white/15"
+              }`}
             >
               <img src={nextOne.url} className="h-6 w-6 rounded-full object-cover shrink-0" alt={nextOne.name} />
-              <span className="truncate text-[11px] font-bold text-gray-200">{nextOne.name}</span>
+              <div className="flex flex-col items-start min-w-0">
+                {isMeOnDeck && (
+                  <span className="text-[9px] leading-none font-black text-amber-300">即將輪到</span>
+                )}
+                <span className="truncate text-[11px] font-bold text-gray-200 max-w-[66px]">
+                  {nextOne.name}
+                </span>
+              </div>
             </button>
           )}
           {nextTwo && (
             <button
               type="button"
               onClick={() => handleInspect(nextTwo.id)}
-              className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white/5 hover:bg-white/15 border border-white/5 transition-colors outline-none opacity-75 hover:opacity-100 max-w-[92px]"
+              className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white/5 hover:bg-white/15 border border-white/5 transition-colors outline-none opacity-75 hover:opacity-100 max-w-[88px]"
             >
               <img src={nextTwo.url} className="h-5 w-5 rounded-full object-cover shrink-0" alt={nextTwo.name} />
               <span className="truncate text-[11px] font-bold text-gray-300">{nextTwo.name}</span>
@@ -310,6 +362,8 @@ export function TurnToast() {
           )}
         </div>
       )}
+
+      {renderDmStepControls()}
 
       <button
         type="button"

@@ -13,6 +13,7 @@ import MyLocationRoundedIcon from "@mui/icons-material/MyLocationRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
 import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
+import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import OBR, { Item, isImage } from "@owlbear-rodeo/sdk";
 import { getPluginId } from "../helpers/getPluginId";
 import "../tailwind.css";
@@ -30,7 +31,8 @@ import {
   TokenStatus,
   formatStatusDuration,
   cleanTokenStatus,
-} from "../components/InitiativeItem";import { StatusIcon } from "../components/StatusIcon";
+} from "../components/InitiativeItem";
+import { StatusIcon } from "../components/StatusIcon";
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
 import {
   extractCharacterSnapshot,
@@ -40,7 +42,6 @@ import {
 import { panToItem } from "../helpers/findItem";
 import { playClickSound } from "../helpers/sound";
 import { STATUS_WORKSHOP_MODAL_ID } from "./SettingsButton";
-
 
 const CUSTOM_STATUSES_ID = "customStatuses";
 
@@ -52,7 +53,7 @@ const PRESET_DURATIONS: Array<{ label: string; duration: number; unit: StatusDur
   { label: "常駐", duration: -1, unit: "round" },
 ];
 
-// Compress uploaded custom status icon to tiny 72px WebP to respect room metadata size cap
+// Compress uploaded custom status icon to lightweight 72px WebP
 function compressStatusIcon(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -91,6 +92,8 @@ export default function Settings(): JSX.Element {
   const [customStatuses, setCustomStatuses] = useState<CustomStatusDef[]>([]);
   const [presetIdx, setPresetIdx] = useState<number>(0);
   const [categoryFilter, setCategoryFilter] = useState<string>("全部");
+  const [tokenSearch, setTokenSearch] = useState<string>("");
+  const [statusSearch, setStatusSearch] = useState<string>("");
   const [showCustomManager, setShowCustomManager] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
@@ -191,10 +194,19 @@ export default function Settings(): JSX.Element {
   }, [sceneTokens, sheetMap]);
 
   const visibleTokens = useMemo(() => {
-    if (tokenFilter === "initiative") return initiativeTokens;
-    if (tokenFilter === "party") return partyTokens;
-    return sceneTokens;
-  }, [tokenFilter, initiativeTokens, partyTokens, sceneTokens]);
+    const base =
+      tokenFilter === "initiative"
+        ? initiativeTokens
+        : tokenFilter === "party"
+        ? partyTokens
+        : sceneTokens;
+    const kw = tokenSearch.trim().toLowerCase();
+    if (!kw) return base;
+    return base.filter((t) => {
+      const name = ((t as any).text?.plainText || t.name || "").toLowerCase();
+      return name.includes(kw);
+    });
+  }, [tokenFilter, initiativeTokens, partyTokens, sceneTokens, tokenSearch]);
 
   const displayNameMap = useMemo(() => {
     const totalCounts: Record<string, number> = {};
@@ -374,11 +386,11 @@ export default function Settings(): JSX.Element {
         const next: TokenStatus[] = [];
         for (const st of meta.statuses as TokenStatus[]) {
           if (st.name !== statusName) {
-            next.push(st);
+            next.push(cleanTokenStatus(st));
             continue;
           }
           const updated = updater(st);
-          if (updated) next.push(updated);
+          if (updated) next.push(cleanTokenStatus(updated));
         }
         if (next.length === 0 && meta.count === undefined) {
           delete item.metadata[initKey];
@@ -445,7 +457,6 @@ export default function Settings(): JSX.Element {
       ? customStatuses.map((c) => (c.name === editingCustomName ? entry : c))
       : [...customStatuses, entry];
 
-    // Guard room metadata payload budget
     if (JSON.stringify(nextList).length > 10000) {
       showToast("自訂狀態圖示總容量過大，請改用向量圖騰或圖庫連結");
       return;
@@ -548,9 +559,17 @@ export default function Settings(): JSX.Element {
     [customStatuses]
   );
 
-  const filteredStatuses = combinedStatuses.filter(
-    (s) => categoryFilter === "全部" || s.category === categoryFilter
-  );
+  const filteredStatuses = combinedStatuses.filter((s) => {
+    const matchCategory = categoryFilter === "全部" || s.category === categoryFilter;
+    if (!matchCategory) return false;
+    const kw = statusSearch.trim().toLowerCase();
+    if (!kw) return true;
+    return (
+      s.name.toLowerCase().includes(kw) ||
+      s.category.toLowerCase().includes(kw) ||
+      (s.description || "").toLowerCase().includes(kw)
+    );
+  });
 
   return (
     <Box
@@ -651,9 +670,17 @@ export default function Settings(): JSX.Element {
         </Stack>
       </Stack>
 
-      {/* Dual-column body */}
-      <Box sx={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "245px minmax(0, 1fr)", overflow: "hidden" }}>
-        {/* Left: Target token selector supporting initiative, party, and all scene tokens */}
+      {/* Responsive dual-column body */}
+      <Box
+        sx={{
+          flex: 1,
+          minHeight: 0,
+          display: "grid",
+          gridTemplateColumns: { xs: "200px minmax(0, 1fr)", sm: "245px minmax(0, 1fr)" },
+          overflow: "hidden",
+        }}
+      >
+        {/* Left: Target token selector */}
         <Box
           sx={{
             display: "flex",
@@ -752,6 +779,31 @@ export default function Settings(): JSX.Element {
             >
               全選
             </Button>
+          </Stack>
+
+          {/* Unit quick search input */}
+          <Stack
+            direction="row"
+            alignItems="center"
+            spacing={0.5}
+            sx={{
+              px: 1.1,
+              py: 0.4,
+              mb: 1,
+              borderRadius: 99,
+              bgcolor: "rgba(0,0,0,0.34)",
+              border: "1px solid rgba(255,255,255,0.1)",
+              flexShrink: 0,
+            }}
+          >
+            <SearchRoundedIcon sx={{ fontSize: 15, color: "rgba(255,255,255,0.45)" }} />
+            <input
+              type="text"
+              value={tokenSearch}
+              onChange={(e) => setTokenSearch(e.target.value)}
+              placeholder="搜尋單位名稱..."
+              className="flex-1 min-w-0 bg-transparent text-xs text-white outline-none placeholder:text-white/35"
+            />
           </Stack>
 
           <Box sx={{ flex: 1, overflowY: "auto", pr: 0.4 }}>
@@ -1023,7 +1075,7 @@ export default function Settings(): JSX.Element {
           </Box>
         ) : (
           <Box sx={{ display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0, p: 1.75, gap: 1.1 }}>
-            {/* Top preset duration strip + synced 2024 exhaustion strip */}
+            {/* Top preset duration strip + synced exhaustion strip */}
             <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" useFlexGap spacing={0.75} sx={{ flexShrink: 0 }}>
               <Stack direction="row" alignItems="center" spacing={0.45}>
                 <Typography sx={{ fontSize: 11, fontWeight: "bold", color: "rgba(255,255,255,0.55)", mr: 0.2 }}>
@@ -1128,33 +1180,64 @@ export default function Settings(): JSX.Element {
               </select>
             </Stack>
 
-            {/* Category filter chips */}
-            <Stack direction="row" spacing={0.55} flexWrap="wrap" useFlexGap sx={{ flexShrink: 0 }}>
-              {categories.map((cat) => (
-                <Chip
-                  key={cat}
-                  size="small"
-                  label={cat}
-                  onClick={() => {
-                    playClickSound();
-                    setCategoryFilter(cat);
-                  }}
-                  sx={{
-                    height: 24,
-                    fontSize: 11,
-                    fontWeight: "bold",
-                    bgcolor: categoryFilter === cat ? "rgba(187,153,255,0.24)" : "rgba(255,255,255,0.05)",
-                    color: categoryFilter === cat ? "#e9d5ff" : "rgba(255,255,255,0.68)",
-                    border: categoryFilter === cat ? "1px solid rgba(187,153,255,0.5)" : "1px solid transparent",
-                    "&:hover": { bgcolor: "rgba(187,153,255,0.2)", color: "white" },
-                  }}
+            {/* Category filter chips and quick status search */}
+            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ flexShrink: 0 }}>
+              <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+                {categories.map((cat) => (
+                  <Chip
+                    key={cat}
+                    size="small"
+                    label={cat}
+                    onClick={() => {
+                      playClickSound();
+                      setCategoryFilter(cat);
+                    }}
+                    sx={{
+                      height: 24,
+                      fontSize: 11,
+                      fontWeight: "bold",
+                      bgcolor: categoryFilter === cat ? "rgba(187,153,255,0.24)" : "rgba(255,255,255,0.05)",
+                      color: categoryFilter === cat ? "#e9d5ff" : "rgba(255,255,255,0.68)",
+                      border: categoryFilter === cat ? "1px solid rgba(187,153,255,0.5)" : "1px solid transparent",
+                      "&:hover": { bgcolor: "rgba(187,153,255,0.2)", color: "white" },
+                    }}
+                  />
+                ))}
+              </Stack>
+
+              <Stack
+                direction="row"
+                alignItems="center"
+                spacing={0.5}
+                sx={{
+                  px: 1.1,
+                  py: 0.3,
+                  borderRadius: 99,
+                  bgcolor: "rgba(0,0,0,0.34)",
+                  border: "1px solid rgba(255,255,255,0.1)",
+                  width: 145,
+                }}
+              >
+                <SearchRoundedIcon sx={{ fontSize: 14, color: "rgba(255,255,255,0.45)" }} />
+                <input
+                  type="text"
+                  value={statusSearch}
+                  onChange={(e) => setStatusSearch(e.target.value)}
+                  placeholder="搜尋狀態..."
+                  className="flex-1 min-w-0 bg-transparent text-xs text-white outline-none placeholder:text-white/35"
                 />
-              ))}
+              </Stack>
             </Stack>
 
-            {/* One-click instant status icon grid */}
+            {/* Responsive one-click instant status icon grid */}
             <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto", pr: 0.5 }}>
-              <Box sx={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 0.9 }}>
+              <Box
+                sx={{
+                  display: "grid",
+                  gridTemplateColumns: { xs: "repeat(3, 1fr)", sm: "repeat(4, 1fr)", md: "repeat(5, 1fr)" },
+                  gap: 0.9,
+                }}
+              >
                 {filteredStatuses.map((def) => {
                   const isActive = activeStatusesOnSelected.some((s) => s.name === def.name);
                   const style = STATUS_TONE_STYLES[def.tone];

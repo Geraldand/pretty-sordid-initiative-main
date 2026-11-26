@@ -34,6 +34,8 @@ export interface CharacterSheetSnapshot {
   level: number;
   profBonus: number;
   exhaustion: number;
+  hitDiceType: string;
+  currentHitDice: number;
   heroicInspiration: boolean;
   sheetCategory: string;
   sheetPermission: "edit" | "readonly" | "name_only" | "hidden";
@@ -96,6 +98,8 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
       level: 1,
       profBonus: 2,
       exhaustion: 0,
+      hitDiceType: "d8",
+      currentHitDice: 1,
       heroicInspiration: false,
       sheetCategory: "uncategorized",
       sheetPermission: "edit",
@@ -130,7 +134,9 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
   const sheetCategory = String(rawMeta.sheetCategory || "uncategorized");
   const sheetPermission = (rawMeta.sheetPermission || "edit") as CharacterSheetSnapshot["sheetPermission"];
   const deathSaves = rawMeta.deathSaves || { successes: 0, failures: 0 };
-
+  const hitDiceType = String(rawMeta.hitDiceType || "d8");
+  const currentHitDice =
+    rawMeta.currentHitDice !== undefined ? Number(rawMeta.currentHitDice) : level;
   const spells = readSheetArray(metadata, SHEET_SPELLS_ID);
   const actions = readSheetArray(metadata, SHEET_ACTIONS_ID);
 
@@ -253,6 +259,8 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
     level,
     profBonus,
     exhaustion,
+    hitDiceType,
+    currentHitDice,
     heroicInspiration,
     sheetCategory,
     sheetPermission,
@@ -289,15 +297,18 @@ export async function clearLinkedConcentrationStatuses(casterId: string): Promis
 
   if (affectedIds.length === 0) return 0;
 
-  await OBR.scene.items.updateItems(affectedIds, (items) => {
-    for (const item of items) {
-      const meta = item.metadata[initKey] as { statuses?: TokenStatus[] } | undefined;
-      if (!meta || !Array.isArray(meta.statuses)) continue;
-      meta.statuses = meta.statuses.filter((s) => s.linkedCasterId !== casterId);
-    }
-  });
-
-  return removedTotal;
+  try {
+    await OBR.scene.items.updateItems(affectedIds, (items) => {
+      for (const item of items) {
+        const meta = item.metadata[initKey] as { statuses?: TokenStatus[] } | undefined;
+        if (!meta || !Array.isArray(meta.statuses)) continue;
+        meta.statuses = meta.statuses.filter((s) => s.linkedCasterId !== casterId);
+      }
+    });
+    return removedTotal;
+  } catch {
+    return 0;
+  }
 }
 
 export async function clearCharacterConcentration(tokenId: string): Promise<number> {

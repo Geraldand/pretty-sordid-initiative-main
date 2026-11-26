@@ -249,7 +249,7 @@ export interface RoomCollabState {
   deadlines: StoryDeadline[];
   envRules: SceneEnvRule[];
   campRest: CampRestState;
-  showMapBadges: boolean;
+  perTurnStatusTick: boolean;
 }
 
 export const DEFAULT_COLLAB_STATE: RoomCollabState = {
@@ -265,7 +265,7 @@ export const DEFAULT_COLLAB_STATE: RoomCollabState = {
     readyTokenIds: [],
     advanceClock: true,
   },
-  showMapBadges: false,
+  perTurnStatusTick: true,
 };
 
 // Rehydrate compact environment preset ids back into full rule objects
@@ -346,8 +346,28 @@ export function parseCollabState(meta: Metadata): RoomCollabState {
       readyTokenIds: Array.isArray(saved.campRest?.readyTokenIds) ? saved.campRest.readyTokenIds : [],
       advanceClock: saved.campRest?.advanceClock !== false,
     },
-    showMapBadges: Boolean(saved.showMapBadges),
+    perTurnStatusTick: saved.perTurnStatusTick !== false,
+    
   };
+}
+
+// Recursively strip null and undefined values before writing to room metadata
+function stripNullish<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((v) => v !== null && v !== undefined)
+      .map((v) => stripNullish(v)) as unknown as T;
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== null && v !== undefined) {
+        out[k] = stripNullish(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
 }
 
 export async function saveCollabState(next: RoomCollabState): Promise<void> {
@@ -356,8 +376,7 @@ export async function saveCollabState(next: RoomCollabState): Promise<void> {
     return preset ? { id: preset.id } : rule;
   });
 
-  // Build strict payload without any legacy null properties
-  const cleanPayload = {
+  const cleanPayload = stripNullish({
     day: next.day,
     timeIndex: next.timeIndex,
     weatherIndex: next.weatherIndex,
@@ -370,9 +389,11 @@ export async function saveCollabState(next: RoomCollabState): Promise<void> {
       readyTokenIds: next.campRest.readyTokenIds,
       advanceClock: next.campRest.advanceClock,
     },
-    showMapBadges: Boolean(next.showMapBadges),
-  };
+    perTurnStatusTick: next.perTurnStatusTick !== false,
+    
+  });
 
+  const legacyKey = getPluginId("explorationState");
   const customKey = getPluginId("customStatuses");
   const updates: Record<string, unknown> = {
     [COLLAB_META_KEY]: cleanPayload,
@@ -381,23 +402,32 @@ export async function saveCollabState(next: RoomCollabState): Promise<void> {
   try {
     const roomMeta = await OBR.room.getMetadata();
 
+    if (roomMeta[legacyKey] !== undefined) {
+      updates[legacyKey] = undefined;
+    }
+
     const rawCustom = roomMeta[customKey];
-    if (Array.isArray(rawCustom) && JSON.stringify(rawCustom).length > 3500) {
-      const shrunk = await Promise.all(
+    if (Array.isArray(rawCustom)) {
+      const needsShrink = JSON.stringify(rawCustom).length > 3500;
+      const sanitizedCustom = await Promise.all(
         rawCustom.map(async (entry: any) => {
+          const base = stripNullish(entry);
           if (
-            entry &&
-            typeof entry.iconUrl === "string" &&
-            entry.iconUrl.startsWith("data:image/") &&
-            entry.iconUrl.length > 1200
+            needsShrink &&
+            base &&
+            typeof base.iconUrl === "string" &&
+            base.iconUrl.startsWith("data:image/") &&
+            base.iconUrl.length > 1200
           ) {
-            const smaller = await shrinkDataUrl(entry.iconUrl, 48);
-            return { ...entry, iconUrl: smaller };
+            const smaller = await shrinkDataUrl(base.iconUrl, 48);
+            return { ...base, iconUrl: smaller };
           }
-          return entry;
+          return base;
         })
       );
-      updates[customKey] = shrunk;
+      if (needsShrink) {
+        updates[customKey] = sanitizedCustom;
+      }
     }
 
     await OBR.room.setMetadata(updates);

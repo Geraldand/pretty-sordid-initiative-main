@@ -151,3 +151,54 @@ input[type="number"] {
 .portrait-rise-in {
   animation: portraitRiseIn 0.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
+/* Sleek subtle scrollbars across dark and light themes */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.32);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(187, 153, 255, 0.65);
+}
+
+@keyframes slideBlackoutIn {
+  0% {
+    opacity: 0;
+    filter: brightness(0);
+  }
+  100% {
+    opacity: 1;
+    filter: brightness(1);
+  }
+}
+
+.slide-blackout-in {
+  animation: slideBlackoutIn 0.65s ease-out forwards;
+}
+
+@keyframes kenBurnsZoom {
+  0% {
+    transform: scale(1);
+  }
+  100% {
+    transform: scale(1.07);
+  }
+}
+
+.slide-kenburns {
+  animation: kenBurnsZoom 14s ease-out forwards;
+}
