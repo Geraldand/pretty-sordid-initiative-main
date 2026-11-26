@@ -5,6 +5,9 @@ import { TokenStatus } from "../components/InitiativeItem";
 const SHEET_META_ID = "com.yourname.character-sheet-extension/metadata";
 const SHEET_SPELLS_ID = "com.yourname.character-sheet-extension/spells";
 const SHEET_ACTIONS_ID = "com.yourname.character-sheet-extension/actions";
+const SHEET_TRACKERS_ID = "com.yourname.character-sheet-extension/trackers";
+const SHEET_SLOTS_ID = "com.yourname.character-sheet-extension/spellSlots";
+export const SHEET_REST_CHANNEL = "com.yourname.character-sheet-extension/rest-events";
 
 export interface TurnEconomyState {
   action: boolean;
@@ -118,10 +121,11 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
   const exhaustion = Math.max(0, Math.min(6, Number(rawMeta.exhaustion) || 0));
   const exhaustionPenalty = exhaustion * 2;
 
-  const hp = Number(rawMeta.health ?? rawMeta["hit points"] ?? 0);
-  const maxHp = Number(rawMeta.maxHealth ?? rawMeta["max hit points"] ?? 0);
-  const tempHp = Number(rawMeta.tempHealth ?? rawMeta["temporary hit points"] ?? 0);
-  const ac = Number(rawMeta.armorClass ?? rawMeta["armor class"] ?? 10);
+  // Read exact metadata keys defined in itemMetadataIds.ts
+  const hp = Number(rawMeta["health"] ?? rawMeta["hit points"] ?? 0);
+  const maxHp = Number(rawMeta["max health"] ?? rawMeta.maxHealth ?? rawMeta["max hit points"] ?? 0);
+  const tempHp = Number(rawMeta["temporary health"] ?? rawMeta.tempHealth ?? rawMeta["temporary hit points"] ?? 0);
+  const ac = Number(rawMeta["armor class"] ?? rawMeta.armorClass ?? 10);
   const heroicInspiration = Boolean(rawMeta.heroicInspiration);
   const sheetCategory = String(rawMeta.sheetCategory || "uncategorized");
   const sheetPermission = (rawMeta.sheetPermission || "edit") as CharacterSheetSnapshot["sheetPermission"];
@@ -265,7 +269,38 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
   };
 }
 
-export async function clearCharacterConcentration(tokenId: string): Promise<void> {
+// Remove all battlefield statuses linked to a specific caster when concentration ends
+export async function clearLinkedConcentrationStatuses(casterId: string): Promise<number> {
+  if (!casterId) return 0;
+  const initKey = getPluginId("metadata");
+  const allItems = await OBR.scene.items.getItems();
+  const affectedIds: string[] = [];
+  let removedTotal = 0;
+
+  for (const item of allItems) {
+    const meta = item.metadata[initKey] as { statuses?: TokenStatus[] } | undefined;
+    if (!meta || !Array.isArray(meta.statuses)) continue;
+    const countLinked = meta.statuses.filter((s) => s.linkedCasterId === casterId).length;
+    if (countLinked > 0) {
+      affectedIds.push(item.id);
+      removedTotal += countLinked;
+    }
+  }
+
+  if (affectedIds.length === 0) return 0;
+
+  await OBR.scene.items.updateItems(affectedIds, (items) => {
+    for (const item of items) {
+      const meta = item.metadata[initKey] as { statuses?: TokenStatus[] } | undefined;
+      if (!meta || !Array.isArray(meta.statuses)) continue;
+      meta.statuses = meta.statuses.filter((s) => s.linkedCasterId !== casterId);
+    }
+  });
+
+  return removedTotal;
+}
+
+export async function clearCharacterConcentration(tokenId: string): Promise<number> {
   await OBR.scene.items.updateItems([tokenId], (items) => {
     if (items.length === 0) return;
     const item = items[0];
@@ -282,6 +317,8 @@ export async function clearCharacterConcentration(tokenId: string): Promise<void
     }
     meta[SHEET_SPELLS_ID] = stubs;
   });
+
+  return clearLinkedConcentrationStatuses(tokenId);
 }
 
 export async function updateCharacterDeathSaves(
@@ -308,7 +345,6 @@ export async function updateCharacterExhaustion(tokenIds: string[], level: numbe
   });
 }
 
-// Decrement minute-based statuses across all scene tokens when world time advances
 export async function advanceTimeOnAllTokenStatuses(minutes: number): Promise<string[]> {
   if (minutes <= 0) return [];
   const initKey = getPluginId("metadata");
@@ -349,6 +385,125 @@ export async function advanceTimeOnAllTokenStatuses(minutes: number): Promise<st
   });
 
   return expiredNotices;
+}
+
+// Execute short or long rest across party tokens and broadcast to character sheet extension
+export async function executePartyRest(
+  restKind: "short" | "long",
+  targetTokenIds: string[]
+): Promise<void> {
+  if (targetTokenIds.length === 0) return;
+
+  await OBR.scene.items.updateItems(targetTokenIds, (items) => {
+    for (const rawItem of items) {
+      const item = rawItem as any;
+      const meta = (item.metadata[SHEET_META_ID] as Record<string, any>) || {};
+      const level = Math.max(1, Number(meta.level) || 1);
+      const profBonus = getProfBonus(level);
+      const maxHp = Number(meta["max health"] ?? meta.maxHealth ?? 0);
+
+      if (restKind === "long") {
+        if (maxHp > 0) meta["health"] = maxHp;
+        meta["temporary health"] = 0;
+        meta.deathSaves = { successes: 0, failures: 0 };
+        meta.currentHitDice = level;
+        if (typeof meta.exhaustion === "number" && meta.exhaustion > 0) {
+          meta.exhaustion = Math.max(0, meta.exhaustion - 1);
+        }
+
+        if (meta.formImageBackup) {
+          if (meta.formImageBackup.image) item.image = { ...meta.formImageBackup.image };
+          if (meta.formImageBackup.grid) item.grid = { ...meta.formImageBackup.grid };
+          if (meta.formImageBackup.scale) item.scale = { ...meta.formImageBackup.scale };
+          delete meta.formImageBackup;
+        }
+
+        // Restore spell slots on long rest
+        const slots = meta[SHEET_SLOTS_ID] || item.metadata[SHEET_SLOTS_ID];
+        if (slots && typeof slots === "object") {
+          const resetSlots: Record<string, any> = {};
+          for (const [lvlKey, slotObj] of Object.entries(slots)) {
+            if (slotObj && typeof slotObj === "object") {
+              resetSlots[lvlKey] = { ...(slotObj as any), current: (slotObj as any).max ?? 0, used: 0 };
+            }
+          }
+          meta[SHEET_SLOTS_ID] = resetSlots;
+          if (item.metadata[SHEET_SLOTS_ID]) item.metadata[SHEET_SLOTS_ID] = resetSlots;
+        }
+      }
+
+      item.metadata[SHEET_META_ID] = meta;
+
+      // Reset action rest charges while keeping array key as lightweight id stubs
+      const rawActions = Array.isArray(item.metadata[SHEET_ACTIONS_ID])
+        ? [...(item.metadata[SHEET_ACTIONS_ID] as any[])]
+        : [];
+      const actionStubs: Array<{ id: string }> = [];
+      for (const entry of rawActions) {
+        if (!entry || !entry.id) continue;
+        actionStubs.push({ id: entry.id });
+        const merged = (item.metadata[`${SHEET_ACTIONS_ID}_${entry.id}`] as any) || entry;
+        let changed = false;
+        const updated = { ...merged };
+
+        if (updated.hasRestTracker) {
+          const shouldReset =
+            restKind === "long" ||
+            (restKind === "short" && (updated.restType || "short") === "short");
+          if (shouldReset) {
+            const maxUses =
+              updated.restMaxMode === "pb"
+                ? profBonus
+                : Math.max(1, Number(updated.restMax) || 1);
+            updated.isRestUsed = false;
+            updated.restCurrent = maxUses;
+            changed = true;
+          }
+        }
+
+        if (restKind === "long" && updated.isFormActive) {
+          updated.isFormActive = false;
+          updated.activeFormId = "";
+          changed = true;
+        }
+
+        if (changed) {
+          item.metadata[`${SHEET_ACTIONS_ID}_${updated.id}`] = updated;
+        }
+      }
+      item.metadata[SHEET_ACTIONS_ID] = actionStubs;
+
+      // Reset custom trackers while keeping array key as lightweight id stubs
+      const rawTrackers = Array.isArray(item.metadata[SHEET_TRACKERS_ID])
+        ? [...(item.metadata[SHEET_TRACKERS_ID] as any[])]
+        : [];
+      const trackerStubs: Array<{ id: string }> = [];
+      for (const entry of rawTrackers) {
+        if (!entry || !entry.id) continue;
+        trackerStubs.push({ id: entry.id });
+        const merged = (item.metadata[`${SHEET_TRACKERS_ID}_${entry.id}`] as any) || entry;
+        const shouldReset =
+          (restKind === "long" && (merged.restType === "short" || merged.restType === "long")) ||
+          (restKind === "short" && merged.restType === "short");
+        if (shouldReset && !merged.linkedItemId) {
+          const updated = { ...merged, current: merged.max };
+          item.metadata[`${SHEET_TRACKERS_ID}_${updated.id}`] = updated;
+        }
+      }
+      item.metadata[SHEET_TRACKERS_ID] = trackerStubs;
+    }
+  });
+
+  await OBR.broadcast.sendMessage(
+    SHEET_REST_CHANNEL,
+    {
+      type: "PARTY_REST",
+      restType: restKind,
+      targetTokenIds,
+      timestamp: Date.now(),
+    },
+    { destination: "ALL" }
+  );
 }
 
 export function rollD20WithBonus(bonus: number): { raw: number; total: number } {

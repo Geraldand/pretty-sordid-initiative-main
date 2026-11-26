@@ -3,35 +3,40 @@ import OBR, { isImage, Item, Metadata } from "@owlbear-rodeo/sdk";
 import Box from "@mui/material/Box";
 import Stack from "@mui/material/Stack";
 import Typography from "@mui/material/Typography";
-import IconButton from "@mui/material/IconButton";
 import Button from "@mui/material/Button";
 import Avatar from "@mui/material/Avatar";
 import Chip from "@mui/material/Chip";
+import LocalFireDepartmentRoundedIcon from "@mui/icons-material/LocalFireDepartmentRounded";
 import TerrainRoundedIcon from "@mui/icons-material/TerrainRounded";
-import CasinoRoundedIcon from "@mui/icons-material/CasinoRounded";
 import TheatersRoundedIcon from "@mui/icons-material/TheatersRounded";
 import AccessTimeRoundedIcon from "@mui/icons-material/AccessTimeRounded";
-import AddRoundedIcon from "@mui/icons-material/AddRounded";
-import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
-import HelpOutlineRoundedIcon from "@mui/icons-material/HelpOutlineRounded";
-import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
-import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
+import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
+import RadioButtonUncheckedRoundedIcon from "@mui/icons-material/RadioButtonUncheckedRounded";
 import WbTwilightRoundedIcon from "@mui/icons-material/WbTwilightRounded";
 import DarkModeRoundedIcon from "@mui/icons-material/DarkModeRounded";
+import CloudQueueRoundedIcon from "@mui/icons-material/CloudQueueRounded";
+import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
+import AcUnitRoundedIcon from "@mui/icons-material/AcUnitRounded";
+import WaterRoundedIcon from "@mui/icons-material/WaterRounded";
+import CompressRoundedIcon from "@mui/icons-material/CompressRounded";
+import FilterHdrRoundedIcon from "@mui/icons-material/FilterHdrRounded";
 import AirRoundedIcon from "@mui/icons-material/AirRounded";
-import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
+import UmbrellaRoundedIcon from "@mui/icons-material/UmbrellaRounded";
+import SevereColdRoundedIcon from "@mui/icons-material/SevereColdRounded";
+import WhatshotRoundedIcon from "@mui/icons-material/WhatshotRounded";
+import ScienceRoundedIcon from "@mui/icons-material/ScienceRounded";
 import DoNotDisturbAltRoundedIcon from "@mui/icons-material/DoNotDisturbAltRounded";
+import AutoFixHighRoundedIcon from "@mui/icons-material/AutoFixHighRounded";
+import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
+import NightsStayRoundedIcon from "@mui/icons-material/NightsStayRounded";
 import {
   DEFAULT_COLLAB_STATE,
   ENV_RULE_PRESETS,
   TIME_PERIODS,
   WEATHER_OPTIONS,
-  ProgressClock,
+  OfficialEnvPreset,
   RoomCollabState,
   SceneEnvRule,
-  RollAdvantageMode,
-  GroupCheckResolution,
-  GroupCheckResult,
   parseCollabState,
   saveCollabState,
   openCenteredSubModal,
@@ -39,106 +44,68 @@ import {
 import {
   extractCharacterSnapshot,
   CharacterSheetSnapshot,
+  executePartyRest,
+  advanceTimeOnAllTokenStatuses,
 } from "../helpers/characterSheetBridge";
 import { TIME_MODAL_ID } from "../modals/TimeCommandModal";
 import { SLIDESHOW_MODAL_ID, loadLocalChapters } from "../helpers/slideshowStore";
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
-import { playClickSound, playRollSound } from "../helpers/sound";
+import { playClickSound } from "../helpers/sound";
 
-const CHECK_TYPES = [
-  { id: "stealth", label: "隱匿", kind: "skill" },
-  { id: "perception", label: "察覺", kind: "skill" },
-  { id: "investigation", label: "調查", kind: "skill" },
-  { id: "insight", label: "洞悉", kind: "skill" },
-  { id: "athletics", label: "運動", kind: "skill" },
-  { id: "acrobatics", label: "體操", kind: "skill" },
-  { id: "str", label: "力豁", kind: "save" },
-  { id: "dex", label: "敏豁", kind: "save" },
-  { id: "con", label: "體豁", kind: "save" },
-  { id: "wis", label: "感豁", kind: "save" },
-] as const;
-
-const CLOCK_COLORS = ["#bb99ff", "#fb7185", "#fbbf24", "#38bdf8", "#34d399"];
-
-interface PartyTokenInfo {
+interface PartyMember {
   id: string;
   name: string;
   url: string;
   snapshot: CharacterSheetSnapshot;
 }
 
-function renderEnvGlyph(iconKey?: string) {
+const ENV_GROUPS: Array<OfficialEnvPreset["group"]> = [
+  "光照與遮蔽",
+  "地形與空間",
+  "氣候與災害",
+  "魔法領域",
+];
+
+function renderEnvIcon(iconKey: string) {
   switch (iconKey) {
     case "dim":
       return <WbTwilightRoundedIcon sx={{ fontSize: 18 }} />;
     case "dark":
       return <DarkModeRoundedIcon sx={{ fontSize: 18 }} />;
+    case "fog":
+      return <CloudQueueRoundedIcon sx={{ fontSize: 18 }} />;
+    case "smoke":
+      return <VisibilityOffRoundedIcon sx={{ fontSize: 18 }} />;
+    case "ice":
+      return <AcUnitRoundedIcon sx={{ fontSize: 18 }} />;
+    case "water":
+      return <WaterRoundedIcon sx={{ fontSize: 18 }} />;
+    case "squeeze":
+      return <CompressRoundedIcon sx={{ fontSize: 18 }} />;
+    case "altitude":
+      return <FilterHdrRoundedIcon sx={{ fontSize: 18 }} />;
     case "wind":
       return <AirRoundedIcon sx={{ fontSize: 18 }} />;
-    case "holy":
-      return <AutoAwesomeRoundedIcon sx={{ fontSize: 18 }} />;
+    case "rain":
+      return <UmbrellaRoundedIcon sx={{ fontSize: 18 }} />;
+    case "cold":
+      return <SevereColdRoundedIcon sx={{ fontSize: 18 }} />;
+    case "heat":
+      return <WhatshotRoundedIcon sx={{ fontSize: 18 }} />;
+    case "poison":
+      return <ScienceRoundedIcon sx={{ fontSize: 18 }} />;
     case "antimagic":
       return <DoNotDisturbAltRoundedIcon sx={{ fontSize: 18 }} />;
+    case "wild":
+      return <AutoFixHighRoundedIcon sx={{ fontSize: 18 }} />;
+    case "holy":
+      return <AutoAwesomeRoundedIcon sx={{ fontSize: 18 }} />;
+    case "unholy":
+      return <NightsStayRoundedIcon sx={{ fontSize: 18 }} />;
     case "terrain":
     default:
       return <TerrainRoundedIcon sx={{ fontSize: 18 }} />;
   }
-}
-
-function SvgProgressClock({
-  segments,
-  filled,
-  color,
-  size = 64,
-}: {
-  segments: number;
-  filled: number;
-  color: string;
-  size?: number;
-}) {
-  const r = 24;
-  const cx = 28;
-  const cy = 28;
-  const slices = [];
-
-  for (let i = 0; i < segments; i++) {
-    const startAngle = (i * 2 * Math.PI) / segments - Math.PI / 2;
-    const endAngle = ((i + 1) * 2 * Math.PI) / segments - Math.PI / 2;
-    const x1 = cx + r * Math.cos(startAngle);
-    const y1 = cy + r * Math.sin(startAngle);
-    const x2 = cx + r * Math.cos(endAngle);
-    const y2 = cy + r * Math.sin(endAngle);
-    const largeArc = endAngle - startAngle > Math.PI ? 1 : 0;
-    const pathData = `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} Z`;
-    const isFilled = i < filled;
-    slices.push(
-      <path
-        key={i}
-        d={pathData}
-        fill={isFilled ? color : "rgba(255,255,255,0.06)"}
-        fillOpacity={isFilled ? 0.85 : 1}
-        stroke="#1b1f31"
-        strokeWidth={2}
-      />
-    );
-  }
-
-  return (
-    <svg width={size} height={size} viewBox="0 0 56 56" style={{ flexShrink: 0 }}>
-      {slices}
-      <circle cx={cx} cy={cy} r={r} fill="none" stroke="rgba(255,255,255,0.22)" strokeWidth={1.5} />
-    </svg>
-  );
-}
-
-function rollWithMode(bonus: number, mode: RollAdvantageMode): GroupCheckResult {
-  const r1 = Math.floor(Math.random() * 20) + 1;
-  if (mode === "normal") {
-    return { raw: r1, rolls: [r1], total: r1 + bonus };
-  }
-  const r2 = Math.floor(Math.random() * 20) + 1;
-  const chosen = mode === "advantage" ? Math.max(r1, r2) : Math.min(r1, r2);
-  return { raw: chosen, rolls: [r1, r2], total: chosen + bonus };
 }
 
 export function ExplorationPanel({
@@ -148,23 +115,11 @@ export function ExplorationPanel({
   role: "GM" | "PLAYER";
   boundTokenId?: string | null;
 }) {
-  const [subTab, setSubTab] = useState<"check" | "scene">("check");
+  const [subTab, setSubTab] = useState<"camp" | "env">("camp");
   const [state, setState] = useState<RoomCollabState>(DEFAULT_COLLAB_STATE);
-  const [partyTokens, setPartyTokens] = useState<PartyTokenInfo[]>([]);
+  const [partyMembers, setPartyMembers] = useState<PartyMember[]>([]);
   const [chapterCount, setChapterCount] = useState(0);
-
-  // Clock drafts
-  const [clockNameDraft, setClockNameDraft] = useState("");
-  const [clockSegmentsDraft, setClockSegmentsDraft] = useState<4 | 6 | 8 | 12>(6);
-
-  // Expanded group check drafts
-  const [checkTypeDraft, setCheckTypeDraft] = useState("stealth");
-  const [checkTitleDraft, setCheckTitleDraft] = useState("");
-  const [checkDcVal, setCheckDcVal] = useState(12);
-  const [checkHideDc, setCheckHideDc] = useState(true);
-  const [checkAdvMode, setCheckAdvMode] = useState<RollAdvantageMode>("normal");
-  const [checkResMode, setCheckResMode] = useState<GroupCheckResolution>("individual");
-  const [rollingValues, setRollingValues] = useState<Record<string, number>>({});
+  const [isResting, setIsResting] = useState(false);
 
   useEffect(() => {
     setChapterCount(loadLocalChapters(role === "GM").length);
@@ -174,24 +129,30 @@ export function ExplorationPanel({
     const unsubRoom = OBR.room.onMetadataChange(apply);
 
     const parseParty = (items: Item[]) => {
-      const list: PartyTokenInfo[] = [];
+      const candidates: Array<{ member: PartyMember; isPlayerCat: boolean }> = [];
       for (const item of items) {
         if (!isImage(item) || (item.layer !== "CHARACTER" && item.layer !== "MOUNT")) continue;
         const meta = (item.metadata || {}) as Record<string, any>;
         if (Object.keys(meta).some((k) => k.startsWith("eu.armindo.embers"))) continue;
         const snapshot = extractCharacterSnapshot(item);
-        const isParty = snapshot.hasSheet && snapshot.sheetPermission === "edit";
-        if (!isParty) continue;
+        if (!snapshot.hasSheet || snapshot.sheetPermission !== "edit") continue;
         if (!item.visible && role !== "GM") continue;
-        list.push({
-          id: item.id,
-          name: (item as any).text?.plainText || item.name || "未命名",
-          url: item.image.url,
-          snapshot,
+        candidates.push({
+          isPlayerCat: snapshot.sheetCategory === "player",
+          member: {
+            id: item.id,
+            name: (item as any).text?.plainText || item.name || "未命名",
+            url: item.image.url,
+            snapshot,
+          },
         });
       }
-      setPartyTokens(list);
+      const hasExplicitParty = candidates.some((c) => c.isPlayerCat);
+      setPartyMembers(
+        (hasExplicitParty ? candidates.filter((c) => c.isPlayerCat) : candidates).map((c) => c.member)
+      );
     };
+
     OBR.scene.items.getItems().then(parseParty);
     const unsubScene = OBR.scene.items.onChange(parseParty);
 
@@ -206,12 +167,90 @@ export function ExplorationPanel({
     await saveCollabState(next);
   };
 
-  const togglePresetEnvRule = (preset: (typeof ENV_RULE_PRESETS)[number]) => {
+  const toggleReadyMember = (tokenId: string) => {
+    if (role !== "GM" && boundTokenId && boundTokenId !== tokenId) return;
+    playClickSound();
+    const cur = state.campRest.readyTokenIds;
+    const nextIds = cur.includes(tokenId) ? cur.filter((id) => id !== tokenId) : [...cur, tokenId];
+    commit({
+      ...state,
+      campRest: { ...state.campRest, readyTokenIds: nextIds },
+    });
+  };
+
+  const handleCompleteCampRest = async () => {
+    if (role !== "GM" || isResting || partyMembers.length === 0) return;
+    playClickSound();
+    setIsResting(true);
+
+    try {
+      const restKind = state.campRest.restType;
+      const targetIds =
+        state.campRest.readyTokenIds.length > 0
+          ? state.campRest.readyTokenIds.filter((id) => partyMembers.some((m) => m.id === id))
+          : partyMembers.map((m) => m.id);
+
+      await executePartyRest(restKind, targetIds);
+
+      let nextDay = state.day;
+      let nextTimeIdx = state.timeIndex;
+      let nextElapsed = state.elapsedMinutes;
+      let nextTimers = state.timers;
+      let nextDeadlines = state.deadlines;
+
+      if (state.campRest.advanceClock) {
+        const addedMinutes = restKind === "long" ? 480 : 60;
+        nextElapsed += addedMinutes;
+
+        nextTimers = state.timers.map((t) => ({
+          ...t,
+          remainingMin: Math.max(0, t.remainingMin - addedMinutes),
+        }));
+
+        if (restKind === "long") {
+          nextTimeIdx += 2;
+          if (nextTimeIdx >= TIME_PERIODS.length) {
+            nextTimeIdx = nextTimeIdx % TIME_PERIODS.length;
+            nextDay += 1;
+            nextDeadlines = state.deadlines.map((d) => ({
+              ...d,
+              remainingDays: Math.max(0, d.remainingDays - 1),
+            }));
+          }
+        }
+
+        await advanceTimeOnAllTokenStatuses(addedMinutes);
+      }
+
+      await commit({
+        ...state,
+        day: nextDay,
+        timeIndex: nextTimeIdx,
+        elapsedMinutes: nextElapsed,
+        timers: nextTimers,
+        deadlines: nextDeadlines,
+        campRest: { ...state.campRest, readyTokenIds: [] },
+      });
+
+      OBR.notification
+        .show(
+          restKind === "long"
+            ? `已完成長休！${targetIds.length} 名冒險者生命、法術位與職業資源已全面恢復`
+            : `已完成短休！${targetIds.length} 名冒險者短休資源已恢復`,
+          "SUCCESS"
+        )
+        .catch(() => {});
+    } finally {
+      setIsResting(false);
+    }
+  };
+
+  const toggleEnvPreset = (preset: OfficialEnvPreset) => {
     if (role !== "GM") return;
     playClickSound();
-    const exists = state.envRules.some((r) => r.label === preset.label);
+    const exists = state.envRules.some((r) => r.id === preset.id || r.label === preset.label);
     const nextRules: SceneEnvRule[] = exists
-      ? state.envRules.filter((r) => r.label !== preset.label)
+      ? state.envRules.filter((r) => r.id !== preset.id && r.label !== preset.label)
       : [
           ...state.envRules,
           {
@@ -225,113 +264,13 @@ export function ExplorationPanel({
     commit({ ...state, envRules: nextRules });
   };
 
-  const addClock = () => {
-    if (role !== "GM" || !clockNameDraft.trim()) return;
-    playClickSound();
-    const entry: ProgressClock = {
-      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
-      name: clockNameDraft.trim(),
-      segments: clockSegmentsDraft,
-      filled: 0,
-      color: CLOCK_COLORS[state.clocks.length % CLOCK_COLORS.length],
-    };
-    commit({ ...state, clocks: [...state.clocks, entry] });
-    setClockNameDraft("");
-  };
-
-  const stepClock = (clockId: string, delta: number) => {
-    if (role !== "GM") return;
-    playClickSound();
-    const nextClocks = state.clocks.map((c) =>
-      c.id === clockId ? { ...c, filled: Math.max(0, Math.min(c.segments, c.filled + delta)) } : c
-    );
-    commit({ ...state, clocks: nextClocks });
-  };
-
-  const startGroupCheck = () => {
-    if (role !== "GM") return;
-    playClickSound();
-    const def = CHECK_TYPES.find((c) => c.id === checkTypeDraft) || CHECK_TYPES[0];
-    commit({
-      ...state,
-      groupCheck: {
-        active: true,
-        checkId: Date.now().toString(36),
-        typeId: def.id,
-        label: def.label,
-        customTitle: checkTitleDraft.trim(),
-        kind: def.kind,
-        dc: checkDcVal,
-        hideDc: checkHideDc,
-        advantageMode: checkAdvMode,
-        resolutionMode: checkResMode,
-        results: {},
-      },
-    });
-    setCheckTitleDraft("");
-  };
-
-  // Play roll.mp3 and spin numbers before committing true d20 result
-  const rollAnimatedForMembers = (targets: PartyTokenInfo[]) => {
-    if (targets.length === 0) return;
-    playRollSound();
-    const gc = state.groupCheck;
-    const finalResults: Record<string, GroupCheckResult> = {};
-
-    for (const member of targets) {
-      const bonus =
-        gc.kind === "save"
-          ? member.snapshot.saveBonuses[gc.typeId] || 0
-          : member.snapshot.skillBonuses[gc.typeId] || 0;
-      finalResults[member.id] = rollWithMode(bonus, gc.advantageMode);
-    }
-
-    let ticks = 0;
-    const interval = window.setInterval(() => {
-      ticks += 1;
-      const frame: Record<string, number> = {};
-      for (const m of targets) {
-        frame[m.id] = Math.floor(Math.random() * 20) + 1;
-      }
-      setRollingValues((prev) => ({ ...prev, ...frame }));
-
-      if (ticks >= 10) {
-        window.clearInterval(interval);
-        setRollingValues((prev) => {
-          const cleaned = { ...prev };
-          for (const m of targets) delete cleaned[m.id];
-          return cleaned;
-        });
-        commit({
-          ...state,
-          groupCheck: {
-            ...gc,
-            results: { ...gc.results, ...finalResults },
-          },
-        });
-      }
-    }, 60);
-  };
-
   const period = TIME_PERIODS[state.timeIndex] || TIME_PERIODS[0];
   const nearestDeadline = state.deadlines.find((d) => d.remainingDays > 0);
-  const formatBonus = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
-
-  const gc = state.groupCheck;
-  const passCount = partyTokens.filter((m) => {
-    const r = gc.results[m.id];
-    return r && r.total >= gc.dc;
-  }).length;
-  const rolledCount = partyTokens.filter((m) => Boolean(gc.results[m.id])).length;
-  const majorityNeeded = Math.ceil(partyTokens.length / 2);
-  const canSeeOutcome = role === "GM" || !gc.hideDc;
-
-  const passWebmUrl = `${import.meta.env.BASE_URL}UI_Ability_Check_D20_01_Static_Pass_Green.webm`;
-  const failWebmUrl = `${import.meta.env.BASE_URL}UI_Ability_Check_D20_01_Static_Fail_Red.webm`;
+  const restType = state.campRest.restType;
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden", px: 1.5, pb: 1.5 }}>
-      {/* Slim dual-shortcut top bar: Time Command + Story Slideshow Theater */}
+      {/* Slim dual-shortcut top bar: Time Command + Story Slideshow */}
       <Stack direction="row" spacing={0.75} mb={1} sx={{ flexShrink: 0 }}>
         <Box
           onClick={() => {
@@ -351,7 +290,7 @@ export function ExplorationPanel({
             alignItems: "center",
             justifyContent: "space-between",
             gap: 0.75,
-            "&:hover": { filter: "brightness(1.1)" },
+            "&:hover": { filter: "brightness(1.12)" },
           }}
         >
           <Stack direction="row" alignItems="center" spacing={0.6} sx={{ minWidth: 0 }}>
@@ -375,7 +314,7 @@ export function ExplorationPanel({
             openCenteredSubModal(
               SLIDESHOW_MODAL_ID,
               `slideshow=true&mode=${role === "GM" ? "workshop" : "replay"}`,
-              920,
+              960,
               680
             );
           }}
@@ -384,34 +323,35 @@ export function ExplorationPanel({
             px: 1.4,
             fontSize: 11,
             fontWeight: 900,
-            bgcolor: "rgba(187,153,255,0.18)",
+            bgcolor: "rgba(187,153,255,0.2)",
             color: "#e9d5ff",
-            border: "1px solid rgba(187,153,255,0.4)",
+            border: "1px solid rgba(187,153,255,0.42)",
             whiteSpace: "nowrap",
             flexShrink: 0,
+            "&:hover": { bgcolor: "rgba(187,153,255,0.34)" },
           }}
         >
           {role === "GM" ? "幻燈片" : `回顧 ${chapterCount}`}
         </Button>
       </Stack>
 
-      {/* Clean 2-tab switch: Group Check / Scene & Clocks */}
+      {/* Clean 2-tab switch: Camp Rest / Official Environments */}
       <Box
         sx={{
           display: "grid",
           gridTemplateColumns: "1fr 1fr",
           gap: 0.5,
-          p: 0.5,
+          p: 0.45,
           mb: 1.25,
           borderRadius: 99,
-          bgcolor: "rgba(0,0,0,0.28)",
+          bgcolor: "rgba(0,0,0,0.3)",
           border: "1px solid rgba(255,255,255,0.06)",
           flexShrink: 0,
         }}
       >
         {[
-          { id: "check", label: "集體檢定", icon: <CasinoRoundedIcon sx={{ fontSize: 14 }} />, dot: gc.active },
-          { id: "scene", label: "環境與進度", icon: <TerrainRoundedIcon sx={{ fontSize: 14 }} />, dot: false },
+          { id: "camp", label: "團隊休整", icon: <LocalFireDepartmentRoundedIcon sx={{ fontSize: 14 }} /> },
+          { id: "env", label: `場景環境 (${state.envRules.length})`, icon: <TerrainRoundedIcon sx={{ fontSize: 14 }} /> },
         ].map((t) => {
           const active = subTab === t.id;
           return (
@@ -424,523 +364,324 @@ export function ExplorationPanel({
               }}
               startIcon={t.icon}
               sx={{
-                position: "relative",
                 borderRadius: 99,
                 fontSize: 11,
                 fontWeight: "bold",
-                py: 0.5,
+                py: 0.45,
                 bgcolor: active ? "#bb99ff" : "transparent",
                 color: active ? "#0f172a" : "rgba(255,255,255,0.7)",
+                "&:hover": {
+                  bgcolor: active ? "#c9adff" : "rgba(255,255,255,0.08)",
+                  color: active ? "#0f172a" : "white",
+                },
               }}
             >
               {t.label}
-              {t.dot && !active && (
-                <span
-                  className="status-orb-pulse"
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: "50%",
-                    backgroundColor: "#34d399",
-                    marginLeft: 6,
-                    display: "inline-block",
-                  }}
-                />
-              )}
             </Button>
           );
         })}
       </Box>
 
-      {/* Scrollable body */}
+      {/* Tab Body */}
       <Box sx={{ flex: 1, overflowY: "auto", pr: 0.4 }}>
-        {/* TAB 1: Expanded Animated Group Check */}
-        {subTab === "check" && (
+        {/* TAB 1: Party Camp & Rest Hub */}
+        {subTab === "camp" && (
           <Stack spacing={1.25}>
-            {role === "GM" && (
-              <Box
-                sx={{
-                  p: 1.25,
-                  borderRadius: 3,
-                  bgcolor: "rgba(0,0,0,0.24)",
-                  border: "1px solid rgba(255,255,255,0.08)",
-                }}
-              >
-                <Stack spacing={0.9}>
-                  <Stack direction="row" spacing={0.6} alignItems="center">
-                    <select
-                      value={checkTypeDraft}
-                      onChange={(e) => setCheckTypeDraft(e.target.value)}
-                      className="w-24 rounded-full bg-black/40 border border-white/15 px-2.5 py-1.5 text-xs font-bold text-white outline-none"
-                    >
-                      {CHECK_TYPES.map((c) => (
-                        <option key={c.id} value={c.id} className="bg-[#222639]">
-                          {c.label}
-                        </option>
-                      ))}
-                    </select>
-
-                    <input
-                      type="text"
-                      value={checkTitleDraft}
-                      onChange={(e) => setCheckTitleDraft(e.target.value)}
-                      placeholder="情境標題，選填"
-                      className="flex-1 min-w-0 rounded-full bg-black/40 border border-white/15 px-3 py-1.5 text-xs text-white outline-none focus:border-[#bb99ff]"
-                    />
-                  </Stack>
-
-                  <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.5} flexWrap="wrap" useFlexGap>
-                    {/* DC stepper without native arrows */}
-                    <Stack direction="row" alignItems="center" sx={{ bgcolor: "rgba(0,0,0,0.38)", borderRadius: 99, px: 0.5, border: "1px solid rgba(255,255,255,0.12)" }}>
-                      <Button size="small" onClick={() => { playClickSound(); setCheckDcVal((v) => Math.max(1, v - 1)); }} sx={{ minWidth: 20, p: 0, color: "white" }}>-</Button>
-                      <Typography sx={{ fontSize: 11, fontFamily: "monospace", fontWeight: 900, color: "#fcd34d", px: 0.4 }}>
-                        DC {checkDcVal}
-                      </Typography>
-                      <Button size="small" onClick={() => { playClickSound(); setCheckDcVal((v) => Math.min(35, v + 1)); }} sx={{ minWidth: 20, p: 0, color: "white" }}>+</Button>
-                    </Stack>
-
-                    {/* Advantage / Normal / Disadvantage cycle */}
-                    <Chip
-                      size="small"
-                      label={checkAdvMode === "advantage" ? "優勢" : checkAdvMode === "disadvantage" ? "劣勢" : "一般"}
-                      onClick={() => {
-                        playClickSound();
-                        setCheckAdvMode((m) =>
-                          m === "normal" ? "advantage" : m === "advantage" ? "disadvantage" : "normal"
-                        );
-                      }}
-                      sx={{
-                        height: 24,
-                        fontSize: 10,
-                        fontWeight: "bold",
-                        bgcolor:
-                          checkAdvMode === "advantage"
-                            ? "rgba(52,211,153,0.22)"
-                            : checkAdvMode === "disadvantage"
-                            ? "rgba(244,63,94,0.22)"
-                            : "rgba(255,255,255,0.08)",
-                        color:
-                          checkAdvMode === "advantage"
-                            ? "#34d399"
-                            : checkAdvMode === "disadvantage"
-                            ? "#fda4af"
-                            : "white",
-                      }}
-                    />
-
-                    {/* Group majority vs Individual */}
-                    <Chip
-                      size="small"
-                      label={checkResMode === "group" ? "過半成功" : "各自結算"}
-                      onClick={() => {
-                        playClickSound();
-                        setCheckResMode((m) => (m === "individual" ? "group" : "individual"));
-                      }}
-                      sx={{
-                        height: 24,
-                        fontSize: 10,
-                        fontWeight: "bold",
-                        bgcolor: checkResMode === "group" ? "rgba(56,189,248,0.2)" : "rgba(255,255,255,0.08)",
-                        color: checkResMode === "group" ? "#7dd3fc" : "rgba(255,255,255,0.75)",
-                      }}
-                    />
-
-                    {/* Public or Hidden DC */}
-                    <FloatingHoverCard content={checkHideDc ? "DC 對玩家保密" : "DC 對玩家公開"} cardWidth={120}>
-                      <IconButton
-                        size="small"
-                        onClick={() => {
-                          playClickSound();
-                          setCheckHideDc((p) => !p);
-                        }}
-                        sx={{ p: 0.4, color: checkHideDc ? "rgba(255,255,255,0.45)" : "#34d399" }}
-                      >
-                        {checkHideDc ? <VisibilityOffRoundedIcon sx={{ fontSize: 16 }} /> : <VisibilityRoundedIcon sx={{ fontSize: 16 }} />}
-                      </IconButton>
-                    </FloatingHoverCard>
-
+            {/* Short / Long rest selector + clock sync toggle */}
+            <Box
+              sx={{
+                p: 1.25,
+                borderRadius: 3,
+                bgcolor: "rgba(0,0,0,0.24)",
+                border: "1px solid rgba(255,255,255,0.08)",
+              }}
+            >
+              <Stack direction="row" spacing={0.75} mb={1}>
+                {(["short", "long"] as const).map((kind) => {
+                  const active = restType === kind;
+                  return (
                     <Button
+                      key={kind}
+                      fullWidth
                       size="small"
-                      onClick={startGroupCheck}
-                      sx={{ borderRadius: 99, bgcolor: "#bb99ff", color: "#0f172a", fontWeight: 900, fontSize: 11, px: 1.75, minWidth: 0 }}
+                      disabled={role !== "GM"}
+                      onClick={() => {
+                        playClickSound();
+                        commit({ ...state, campRest: { ...state.campRest, restType: kind } });
+                      }}
+                      sx={{
+                        borderRadius: 99,
+                        fontSize: 12,
+                        fontWeight: 900,
+                        py: 0.5,
+                        bgcolor: active
+                          ? kind === "long"
+                            ? "#38bdf8"
+                            : "#34d399"
+                          : "rgba(255,255,255,0.06)",
+                        color: active ? "#0f172a" : "rgba(255,255,255,0.65)",
+                        "&:hover": {
+                          bgcolor: active
+                            ? kind === "long"
+                              ? "#7dd3fc"
+                              : "#6ee7b7"
+                            : "rgba(255,255,255,0.12)",
+                        },
+                      }}
                     >
-                      發起
+                      {kind === "short" ? "短休・1 小時" : "長休・8 小時"}
                     </Button>
-                  </Stack>
-                </Stack>
-              </Box>
-            )}
+                  );
+                })}
+              </Stack>
 
-            {!gc.active ? (
+              <Stack direction="row" alignItems="center" justifyContent="space-between">
+                <Typography sx={{ fontSize: 11, color: "rgba(255,255,255,0.65)" }}>
+                  {restType === "long"
+                    ? "恢復滿血、生命骰、法術位、資源並減 1 級力竭"
+                    : "重置所有短休職業能力與充能資源"}
+                </Typography>
+                {role === "GM" && (
+                  <Chip
+                    size="small"
+                    label={state.campRest.advanceClock ? "推進時間" : "不推進"}
+                    onClick={() => {
+                      playClickSound();
+                      commit({
+                        ...state,
+                        campRest: { ...state.campRest, advanceClock: !state.campRest.advanceClock },
+                      });
+                    }}
+                    sx={{
+                      height: 22,
+                      fontSize: 10,
+                      fontWeight: "bold",
+                      flexShrink: 0,
+                      ml: 1,
+                      bgcolor: state.campRest.advanceClock ? "rgba(187,153,255,0.22)" : "rgba(255,255,255,0.07)",
+                      color: state.campRest.advanceClock ? "#e9d5ff" : "rgba(255,255,255,0.5)",
+                      "&:hover": { bgcolor: "rgba(187,153,255,0.34)" },
+                    }}
+                  />
+                )}
+              </Stack>
+            </Box>
+
+            {/* Party readiness list */}
+            {partyMembers.length === 0 ? (
               <Typography sx={{ textAlign: "center", fontSize: 12, color: "rgba(255,255,255,0.4)", py: 5 }}>
-                尚無進行中的集體檢定
+                場景中尚未偵測到冒險小隊成員
               </Typography>
             ) : (
-              <>
-                {/* Active check summary banner */}
-                <Box
-                  sx={{
-                    px: 1.4,
-                    py: 0.9,
-                    borderRadius: 2.5,
-                    bgcolor: "rgba(187,153,255,0.14)",
-                    border: "1px solid rgba(187,153,255,0.35)",
-                  }}
-                >
-                  <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
-                    <Box sx={{ minWidth: 0 }}>
-                      <Typography sx={{ fontSize: 13, fontWeight: 900, color: "#f3e8ff" }} noWrap>
-                        {gc.customTitle || `${gc.label}檢定`}
-                      </Typography>
-                      <Stack direction="row" spacing={0.75} alignItems="center">
-                        <Typography sx={{ fontSize: 10, fontWeight: "bold", color: "#cbd5e1" }}>
-                          {gc.label}・DC {canSeeOutcome ? gc.dc : "保密"}
-                        </Typography>
-                        {gc.advantageMode !== "normal" && (
-                          <Typography sx={{ fontSize: 10, fontWeight: "bold", color: gc.advantageMode === "advantage" ? "#34d399" : "#fb7185" }}>
-                            ・{gc.advantageMode === "advantage" ? "優勢" : "劣勢"}
-                          </Typography>
-                        )}
-                      </Stack>
-                    </Box>
+              <Stack spacing={0.75}>
+                {partyMembers.map((member) => {
+                  const isReady = state.campRest.readyTokenIds.includes(member.id);
+                  const canClick = role === "GM" || !boundTokenId || boundTokenId === member.id;
 
-                    {role === "GM" && (
-                      <Stack direction="row" spacing={0.4} sx={{ flexShrink: 0 }}>
-                        <Button
-                          size="small"
-                          onClick={() => {
-                            const pending = partyTokens.filter((m) => !gc.results[m.id]);
-                            rollAnimatedForMembers(pending);
-                          }}
-                          sx={{ fontSize: 11, fontWeight: "bold", color: "#7dd3fc", minWidth: 0, px: 0.75 }}
-                        >
-                          代擲
-                        </Button>
-                        <Button
-                          size="small"
-                          onClick={() => {
-                            playClickSound();
-                            commit({ ...state, groupCheck: { ...gc, active: false, results: {} } });
-                          }}
-                          sx={{ fontSize: 11, fontWeight: "bold", color: "#fda4af", minWidth: 0, px: 0.75 }}
-                        >
-                          結束
-                        </Button>
-                      </Stack>
-                    )}
-                  </Stack>
-
-                  {canSeeOutcome && rolledCount > 0 && (
-                    <Stack direction="row" alignItems="center" justifyContent="space-between" mt={0.6} pt={0.6} sx={{ borderTop: "1px solid rgba(255,255,255,0.1)" }}>
-                      <Typography sx={{ fontSize: 11, fontFamily: "monospace", fontWeight: "bold", color: "#e2e8f0" }}>
-                        通過 {passCount} / {partyTokens.length}
-                      </Typography>
-                      {gc.resolutionMode === "group" && rolledCount === partyTokens.length && (
-                        <Typography
-                          sx={{
-                            fontSize: 11,
-                            fontWeight: 900,
-                            color: passCount >= majorityNeeded ? "#34d399" : "#fb7185",
-                          }}
-                        >
-                          {passCount >= majorityNeeded ? "團體檢定通過" : "團體檢定失敗"}
-                        </Typography>
-                      )}
-                    </Stack>
-                  )}
-                </Box>
-
-                {/* Member roll rows with pass/fail webm animations */}
-                <Stack spacing={0.75}>
-                  {partyTokens.map((member) => {
-                    const isRolling = rollingValues[member.id] !== undefined;
-                    const res = gc.results[member.id];
-                    const bonus =
-                      gc.kind === "save"
-                        ? member.snapshot.saveBonuses[gc.typeId] || 0
-                        : member.snapshot.skillBonuses[gc.typeId] || 0;
-                    const passed = res ? res.total >= gc.dc : false;
-                    const isMe = boundTokenId === member.id;
-
-                    return (
-                      <Box
-                        key={member.id}
-                        sx={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          px: 1.15,
-                          py: 0.85,
-                          borderRadius: 2.5,
-                          bgcolor: isMe ? "rgba(56,189,248,0.1)" : "rgba(255,255,255,0.04)",
-                          border: isMe
-                            ? "1px solid rgba(56,189,248,0.35)"
-                            : "1px solid rgba(255,255,255,0.07)",
-                        }}
-                      >
-                        <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0, flex: 1 }}>
-                          <Avatar src={member.url} sx={{ width: 28, height: 28 }} />
+                  return (
+                    <Box
+                      key={member.id}
+                      onClick={() => canClick && toggleReadyMember(member.id)}
+                      sx={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        px: 1.2,
+                        py: 0.85,
+                        borderRadius: 2.5,
+                        cursor: canClick ? "pointer" : "default",
+                        bgcolor: isReady ? "rgba(16,185,129,0.14)" : "rgba(255,255,255,0.04)",
+                        border: isReady ? "1px solid rgba(52,211,153,0.45)" : "1px solid rgba(255,255,255,0.07)",
+                        transition: "all 0.15s",
+                        "&:hover": canClick ? { bgcolor: isReady ? "rgba(16,185,129,0.22)" : "rgba(255,255,255,0.08)" } : {},
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0 }}>
+                        <Avatar src={member.url} sx={{ width: 28, height: 28 }} />
+                        <Box sx={{ minWidth: 0 }}>
                           <Typography sx={{ fontSize: 13, fontWeight: "bold", color: "white" }} noWrap>
                             {member.name}
                           </Typography>
-                          <Typography sx={{ fontSize: 11, fontFamily: "monospace", color: "#94a3b8" }}>
-                            {formatBonus(bonus)}
-                          </Typography>
-                        </Stack>
-
-                        {isRolling ? (
-                          <Box
-                            sx={{
-                              px: 1.5,
-                              py: 0.25,
-                              borderRadius: 99,
-                              bgcolor: "rgba(187,153,255,0.25)",
-                              color: "#e9d5ff",
-                              fontFamily: "monospace",
-                              fontWeight: 900,
-                              fontSize: 15,
-                            }}
-                          >
-                            {rollingValues[member.id]}
-                          </Box>
-                        ) : res ? (
-                          <FloatingHoverCard
-                            cardWidth={175}
-                            content={
-                              <Box>
-                                <Typography sx={{ fontSize: 11, fontWeight: "bold", color: "#bb99ff" }}>
-                                  擲骰明細
-                                </Typography>
-                                <Typography sx={{ fontSize: 11, color: "#e2e8f0", mt: 0.25 }}>
-                                  骰面：{(res.rolls || [res.raw]).join(" / ")}（取 {res.raw}）
-                                </Typography>
-                                <Typography sx={{ fontSize: 11, color: "#94a3b8" }}>
-                                  調整值：{formatBonus(bonus)}
-                                </Typography>
-                              </Box>
-                            }
-                          >
-                            <Stack direction="row" alignItems="center" spacing={0.75}>
-                              <Typography
-                                sx={{
-                                  fontSize: 16,
-                                  fontWeight: 900,
-                                  fontFamily: "monospace",
-                                  color: res.raw === 20 ? "#34d399" : res.raw === 1 ? "#fb7185" : "white",
-                                }}
-                              >
-                                {res.total}
+                          <Stack direction="row" spacing={0.75} alignItems="center">
+                            {member.snapshot.maxHp > 0 && (
+                              <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: "#94a3b8" }}>
+                                HP {member.snapshot.hp}/{member.snapshot.maxHp}
                               </Typography>
-                              {canSeeOutcome && (
-                                <video
-                                  key={`${gc.checkId}-${member.id}-${passed ? "pass" : "fail"}`}
-                                  src={passed ? passWebmUrl : failWebmUrl}
-                                  autoPlay
-                                  muted
-                                  playsInline
-                                  style={{ width: 28, height: 28, objectFit: "contain", pointerEvents: "none" }}
-                                />
-                              )}
-                            </Stack>
-                          </FloatingHoverCard>
+                            )}
+                            {member.snapshot.exhaustion > 0 && (
+                              <Typography sx={{ fontSize: 10, fontWeight: "bold", color: "#fda4af" }}>
+                                力竭 {member.snapshot.exhaustion}
+                              </Typography>
+                            )}
+                          </Stack>
+                        </Box>
+                      </Stack>
+
+                      <Stack direction="row" alignItems="center" spacing={0.5} sx={{ flexShrink: 0 }}>
+                        <Typography sx={{ fontSize: 11, fontWeight: "bold", color: isReady ? "#34d399" : "rgba(255,255,255,0.45)" }}>
+                          {isReady ? "已就緒" : "未就緒"}
+                        </Typography>
+                        {isReady ? (
+                          <CheckCircleRoundedIcon sx={{ fontSize: 18, color: "#34d399" }} />
                         ) : (
-                          <Button
-                            size="small"
-                            onClick={() => rollAnimatedForMembers([member])}
-                            sx={{
-                              borderRadius: 99,
-                              bgcolor: "rgba(56,189,248,0.22)",
-                              color: "#7dd3fc",
-                              fontSize: 11,
-                              fontWeight: "bold",
-                              px: 1.5,
-                              py: 0.25,
-                              minWidth: 0,
-                            }}
-                          >
-                            擲骰
-                          </Button>
+                          <RadioButtonUncheckedRoundedIcon sx={{ fontSize: 18, color: "rgba(255,255,255,0.3)" }} />
                         )}
-                      </Box>
-                    );
-                  })}
-                </Stack>
-              </>
+                      </Stack>
+                    </Box>
+                  );
+                })}
+              </Stack>
+            )}
+
+            {/* GM trigger rest execution */}
+            {role === "GM" && partyMembers.length > 0 && (
+              <Button
+                fullWidth
+                disabled={isResting}
+                onClick={handleCompleteCampRest}
+                startIcon={<LocalFireDepartmentRoundedIcon />}
+                sx={{
+                  mt: 0.5,
+                  borderRadius: 99,
+                  py: 0.9,
+                  fontSize: 12,
+                  fontWeight: 900,
+                  bgcolor: restType === "long" ? "#38bdf8" : "#34d399",
+                  color: "#0f172a",
+                  "&:hover": { bgcolor: restType === "long" ? "#7dd3fc" : "#6ee7b7" },
+                }}
+              >
+                {state.campRest.readyTokenIds.length > 0
+                  ? `執行${restType === "long" ? "長休" : "短休"}（套用至已就緒 ${state.campRest.readyTokenIds.length} 人）`
+                  : `執行全隊${restType === "long" ? "長休" : "短休"}`}
+              </Button>
             )}
           </Stack>
         )}
 
-        {/* TAB 2: Iconized Environment Toggles + Clean Circular Progress Clocks */}
-        {subTab === "scene" && (
-          <Stack spacing={2}>
-            {/* Pure icon environment toggle bar */}
-            <Box>
-              <Stack direction="row" alignItems="center" spacing={0.5} mb={0.9}>
-                <Typography sx={{ fontSize: 11, fontWeight: 900, color: "#94a3b8" }}>
-                  場景環境
-                </Typography>
-                <FloatingHoverCard
-                  cardWidth={200}
-                  content="點亮圖標即同步於戰鬥與探索頂部顯示，滑鼠移至圖標即可檢視環境規則。"
+        {/* TAB 2: Official D&D 2024 Scene Environment Rules */}
+        {subTab === "env" && (
+          <Stack spacing={1.5}>
+            {role === "GM" && state.envRules.length > 0 && (
+              <Stack
+                direction="row"
+                alignItems="center"
+                justifyContent="space-between"
+                spacing={1}
+                sx={{ px: 0.5 }}
+              >
+                <Typography
+                  sx={{
+                    flex: 1,
+                    minWidth: 0,
+                    fontSize: 11,
+                    color: "rgba(255,255,255,0.68)",
+                    fontWeight: "bold",
+                    lineHeight: 1.45,
+                  }}
                 >
-                  <HelpOutlineRoundedIcon sx={{ fontSize: 14, color: "rgba(255,255,255,0.45)", cursor: "help" }} />
-                </FloatingHoverCard>
-              </Stack>
-
-              <Box sx={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 0.75 }}>
-                {ENV_RULE_PRESETS.map((preset) => {
-                  const active = state.envRules.some((r) => r.label === preset.label);
-                  const color =
-                    preset.tone === "danger"
-                      ? "#fb7185"
-                      : preset.tone === "warn"
-                      ? "#fbbf24"
-                      : preset.tone === "buff"
-                      ? "#34d399"
-                      : "#38bdf8";
-
-                  return (
-                    <FloatingHoverCard
-                      key={preset.id}
-                      cardWidth={195}
-                      content={
-                        <Box>
-                          <Typography sx={{ fontSize: 12, fontWeight: 900, color }}>{preset.label}</Typography>
-                          <Typography sx={{ fontSize: 11, color: "#cbd5e1", mt: 0.25 }}>{preset.detail}</Typography>
-                        </Box>
-                      }
-                    >
-                      <Box
-                        onClick={() => togglePresetEnvRule(preset)}
-                        sx={{
-                          width: "100%",
-                          aspectRatio: "1",
-                          borderRadius: 2.5,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          cursor: role === "GM" ? "pointer" : "default",
-                          bgcolor: active ? `${color}26` : "rgba(0,0,0,0.26)",
-                          border: active ? `1.5px solid ${color}` : "1px solid rgba(255,255,255,0.08)",
-                          color: active ? color : "rgba(255,255,255,0.42)",
-                          boxShadow: active ? `0 0 10px ${color}44` : "none",
-                          transition: "all 0.15s",
-                        }}
-                      >
-                        {renderEnvGlyph(preset.iconKey)}
-                      </Box>
-                    </FloatingHoverCard>
-                  );
-                })}
-              </Box>
-            </Box>
-
-            {/* Circular Progress Clocks */}
-            <Box>
-              <Stack direction="row" alignItems="center" spacing={0.5} mb={0.9}>
-                <Typography sx={{ fontSize: 11, fontWeight: 900, color: "#94a3b8" }}>
-                  進度鐘
+                  作用中環境：{state.envRules.map((r) => r.label).join("、")}
                 </Typography>
-                <FloatingHoverCard
-                  cardWidth={200}
-                  content="DM 左鍵點擊圓盤推進一格、右鍵退回一格，適合追蹤警戒度、儀式詠唱或追逐距離。"
+                <Button
+                  size="small"
+                  onClick={() => {
+                    playClickSound();
+                    commit({ ...state, envRules: [] });
+                  }}
+                  sx={{
+                    borderRadius: 99,
+                    fontSize: 10,
+                    fontWeight: "bold",
+                    px: 1.4,
+                    py: 0.35,
+                    minWidth: 0,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                    bgcolor: "rgba(244,63,94,0.18)",
+                    color: "#fda4af",
+                    "&:hover": { bgcolor: "rgba(244,63,94,0.34)" },
+                  }}
                 >
-                  <HelpOutlineRoundedIcon sx={{ fontSize: 14, color: "rgba(255,255,255,0.45)", cursor: "help" }} />
-                </FloatingHoverCard>
+                  清除全部
+                </Button>
               </Stack>
+            )}
 
-              {role === "GM" && (
-                <Stack direction="row" spacing={0.5} mb={1.25} alignItems="center">
-                  <input
-                    type="text"
-                    value={clockNameDraft}
-                    onChange={(e) => setClockNameDraft(e.target.value)}
-                    placeholder="進度鐘名稱"
-                    className="flex-1 min-w-0 rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs font-bold text-white outline-none focus:border-[#bb99ff]"
-                  />
-                  <Stack direction="row" spacing={0.3}>
-                    {([4, 6, 8, 12] as const).map((seg) => (
-                      <Chip
-                        key={seg}
-                        size="small"
-                        label={seg}
-                        onClick={() => {
-                          playClickSound();
-                          setClockSegmentsDraft(seg);
-                        }}
-                        sx={{
-                          height: 24,
-                          minWidth: 24,
-                          fontSize: 10,
-                          fontWeight: "bold",
-                          bgcolor: clockSegmentsDraft === seg ? "#bb99ff" : "rgba(255,255,255,0.07)",
-                          color: clockSegmentsDraft === seg ? "#0f172a" : "rgba(255,255,255,0.65)",
-                        }}
-                      />
-                    ))}
-                  </Stack>
-                  <IconButton size="small" onClick={addClock} sx={{ bgcolor: "#bb99ff", color: "#0f172a" }}>
-                    <AddRoundedIcon fontSize="small" />
-                  </IconButton>
-                </Stack>
-              )}
+            {ENV_GROUPS.map((groupName) => {
+              const items = ENV_RULE_PRESETS.filter((p) => p.group === groupName);
+              return (
+                <Box key={groupName}>
+                  <Typography sx={{ fontSize: 11, fontWeight: 900, color: "#94a3b8", mb: 0.75, px: 0.25 }}>
+                    {groupName}
+                  </Typography>
+                  <Box sx={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 0.75 }}>
+                    {items.map((preset) => {
+                      const active = state.envRules.some(
+                        (r) => r.id === preset.id || r.label === preset.label
+                      );
+                      const color =
+                        preset.tone === "danger"
+                          ? "#fb7185"
+                          : preset.tone === "warn"
+                          ? "#fbbf24"
+                          : preset.tone === "buff"
+                          ? "#34d399"
+                          : "#38bdf8";
 
-              {state.clocks.length === 0 ? (
-                <Typography sx={{ textAlign: "center", fontSize: 12, color: "rgba(255,255,255,0.35)", py: 4 }}>
-                  尚無進行中的進度鐘
-                </Typography>
-              ) : (
-                <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 1 }}>
-                  {state.clocks.map((clk) => (
-                    <Box
-                      key={clk.id}
-                      sx={{
-                        p: 1.25,
-                        borderRadius: 3,
-                        bgcolor: "rgba(0,0,0,0.24)",
-                        border: "1px solid rgba(255,255,255,0.08)",
-                        display: "flex",
-                        flexDirection: "column",
-                        alignItems: "center",
-                        gap: 0.6,
-                        position: "relative",
-                      }}
-                    >
-                      {role === "GM" && (
-                        <IconButton
-                          size="small"
-                          onClick={() => {
-                            playClickSound();
-                            commit({ ...state, clocks: state.clocks.filter((c) => c.id !== clk.id) });
-                          }}
-                          sx={{ position: "absolute", top: 4, right: 4, p: 0.25, color: "rgba(255,255,255,0.35)", "&:hover": { color: "#f87171" } }}
+                      return (
+                        <FloatingHoverCard
+                          key={preset.id}
+                          cardWidth={210}
+                          content={
+                            <Box>
+                              <Typography sx={{ fontSize: 12, fontWeight: 900, color }}>
+                                {preset.label}
+                              </Typography>
+                              <Typography sx={{ fontSize: 11, color: "#cbd5e1", mt: 0.3 }}>
+                                {preset.detail}
+                              </Typography>
+                            </Box>
+                          }
                         >
-                          <DeleteOutlineRoundedIcon sx={{ fontSize: 14 }} />
-                        </IconButton>
-                      )}
-
-                      <Box
-                        onClick={() => stepClock(clk.id, 1)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          stepClock(clk.id, -1);
-                        }}
-                        sx={{ cursor: role === "GM" ? "pointer" : "default" }}
-                      >
-                        <SvgProgressClock segments={clk.segments} filled={clk.filled} color={clk.color} size={64} />
-                      </Box>
-
-                      <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "white", textAlign: "center", width: "100%" }} noWrap>
-                        {clk.name}
-                      </Typography>
-                      <Typography sx={{ fontSize: 11, fontFamily: "monospace", fontWeight: "bold", color: clk.color }}>
-                        {clk.filled} / {clk.segments}
-                      </Typography>
-                    </Box>
-                  ))}
+                          <Box
+                            onClick={() => toggleEnvPreset(preset)}
+                            sx={{
+                              width: "100%",
+                              py: 0.9,
+                              px: 0.4,
+                              borderRadius: 2.5,
+                              display: "flex",
+                              flexDirection: "column",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              gap: 0.4,
+                              cursor: role === "GM" ? "pointer" : "default",
+                              bgcolor: active ? `${color}26` : "rgba(0,0,0,0.26)",
+                              border: active ? `1.5px solid ${color}` : "1px solid rgba(255,255,255,0.08)",
+                              color: active ? color : "rgba(255,255,255,0.52)",
+                              boxShadow: active ? `0 0 10px ${color}3d` : "none",
+                              transition: "all 0.14s",
+                              "&:hover":
+                                role === "GM"
+                                  ? {
+                                      bgcolor: active ? `${color}38` : "rgba(255,255,255,0.09)",
+                                      borderColor: active ? color : "rgba(255,255,255,0.24)",
+                                    }
+                                  : {},
+                            }}
+                          >
+                            {renderEnvIcon(preset.iconKey)}
+                            <Typography sx={{ fontSize: 10, fontWeight: "bold", color: active ? color : "#cbd5e1" }} noWrap>
+                              {preset.label.slice(0, 4)}
+                            </Typography>
+                          </Box>
+                        </FloatingHoverCard>
+                      );
+                    })}
+                  </Box>
                 </Box>
-              )}
-            </Box>
+              );
+            })}
           </Stack>
         )}
       </Box>

@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState } from "react";
 import OBR, { isImage, Item, Metadata, Player } from "@owlbear-rodeo/sdk";
 import { Avatar, Box, Button, Chip, Stack, Typography, useTheme } from "@mui/material";
 import ShieldRoundedIcon from "@mui/icons-material/ShieldRounded";
@@ -22,7 +22,10 @@ import {
   parseCollabState,
   getBoundTokenId,
   setBoundTokenId,
+  openCenteredSubModal,
 } from "../helpers/roomCollabStore";
+import { UNIT_INSPECT_MODAL_ID } from "../modals/UnitInspectModal";
+import { STATUS_WORKSHOP_MODAL_ID } from "../settings/SettingsButton";
 import { playClickSound } from "../helpers/sound";
 
 const addIcon = new URL("../assets/add.svg#icon", import.meta.url).toString();
@@ -39,13 +42,11 @@ export function App() {
   const [role, setRole] = useState<"GM" | "PLAYER">("PLAYER");
   const [activeMode, setActiveMode] = useState<"combat" | "exploration">("combat");
   const [collabState, setCollabState] = useState<RoomCollabState>(DEFAULT_COLLAB_STATE);
-  const [hasUnreadExploration, setHasUnreadExploration] = useState(false);
 
   const [partyChoices, setPartyChoices] = useState<BindableCharacter[]>([]);
   const [boundTokenId, setLocalBoundTokenId] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
 
-  const lastSeenCheckIdRef = useRef<string>("");
   const theme = useTheme();
   addThemeToBody(theme.palette.mode);
 
@@ -69,22 +70,13 @@ export function App() {
           zipperInitiativeEnabled
         )
       );
-      const parsed = parseCollabState(roomMetadata);
-      setCollabState(parsed);
-
-      if (
-        parsed.groupCheck.active &&
-        parsed.groupCheck.checkId &&
-        parsed.groupCheck.checkId !== lastSeenCheckIdRef.current
-      ) {
-        lastSeenCheckIdRef.current = parsed.groupCheck.checkId;
-        setHasUnreadExploration(true);
-      }
+      setCollabState(parseCollabState(roomMetadata));
     };
     OBR.room.getMetadata().then(handleRoomMetadataChange);
     return OBR.room.onMetadataChange(handleRoomMetadataChange);
   }, []);
 
+  // Load adventuring party members for player binding
   useEffect(() => {
     if (!sceneReady) return;
     setLocalBoundTokenId(getBoundTokenId());
@@ -117,8 +109,7 @@ export function App() {
 
   useEffect(() => {
     if (activeMode === "exploration") {
-      setHasUnreadExploration(false);
-      OBR.action.setHeight(580).catch(() => {});
+      OBR.action.setHeight(590).catch(() => {});
     }
   }, [activeMode]);
 
@@ -176,6 +167,51 @@ export function App() {
           }
         },
       });
+      OBR.contextMenu.create({
+        id: getPluginId("menu/status-quick"),
+        icons: [
+          {
+            icon: "/icon.svg",
+            label: role === "GM" ? "檢視與設定狀態" : "檢視單位狀態",
+            filter: {
+              some: [
+                { key: "layer", value: "CHARACTER", coordinator: "||" },
+                { key: "layer", value: "MOUNT" },
+              ],
+            },
+          },
+        ],
+        async onClick(context) {
+          const targets = context.items.filter(
+            (item) => item.layer === "CHARACTER" || item.layer === "MOUNT"
+          );
+          if (targets.length === 0) return;
+
+          if (targets.length === 1 || role !== "GM") {
+            await openCenteredSubModal(
+              UNIT_INSPECT_MODAL_ID,
+              `inspect=true&id=${encodeURIComponent(targets[0].id)}`,
+              460,
+              620
+            );
+          } else {
+            const [vw, vh] = await Promise.all([
+              OBR.viewport.getWidth(),
+              OBR.viewport.getHeight(),
+            ]);
+            const width = Math.min(780, Math.max(560, Math.floor(vw * 0.84)));
+            const height = Math.min(600, Math.max(460, Math.floor(vh * 0.82)));
+            const idsParam = targets.map((t) => t.id).join(",");
+            await OBR.modal.open({
+              id: STATUS_WORKSHOP_MODAL_ID,
+              url: `/src/settings/settings.html?tokenIds=${encodeURIComponent(idsParam)}`,
+              width,
+              height,
+              fullScreen: false,
+            });
+          }
+        },
+      });
     });
   }, [role]);
 
@@ -185,6 +221,7 @@ export function App() {
 
   const boundChar = partyChoices.find((c) => c.id === boundTokenId) || null;
   const currentPeriod = TIME_PERIODS[collabState.timeIndex] || TIME_PERIODS[1];
+  const hasRestReadyActivity = collabState.campRest.readyTokenIds.length > 0;
 
   return (
     <Box
@@ -206,7 +243,7 @@ export function App() {
             gap: 0.5,
             p: 0.45,
             borderRadius: 99,
-            bgcolor: "rgba(0,0,0,0.3)",
+            bgcolor: "rgba(0,0,0,0.32)",
             border: "1px solid rgba(255,255,255,0.08)",
           }}
         >
@@ -223,8 +260,11 @@ export function App() {
               fontWeight: "bold",
               py: 0.45,
               bgcolor: activeMode === "combat" ? "#bb99ff" : "transparent",
-              color: activeMode === "combat" ? "#0f172a" : "rgba(255,255,255,0.68)",
-              "&:hover": { bgcolor: activeMode === "combat" ? "#a78bfa" : "rgba(255,255,255,0.06)" },
+              color: activeMode === "combat" ? "#0f172a" : "rgba(255,255,255,0.72)",
+              "&:hover": {
+                bgcolor: activeMode === "combat" ? "#c9adff" : "rgba(255,255,255,0.08)",
+                color: activeMode === "combat" ? "#0f172a" : "white",
+              },
             }}
           >
             戰鬥先攻
@@ -235,7 +275,6 @@ export function App() {
             onClick={() => {
               playClickSound();
               setActiveMode("exploration");
-              setHasUnreadExploration(false);
             }}
             sx={{
               borderRadius: 99,
@@ -243,12 +282,15 @@ export function App() {
               fontWeight: "bold",
               py: 0.45,
               bgcolor: activeMode === "exploration" ? "#bb99ff" : "transparent",
-              color: activeMode === "exploration" ? "#0f172a" : "rgba(255,255,255,0.68)",
-              "&:hover": { bgcolor: activeMode === "exploration" ? "#a78bfa" : "rgba(255,255,255,0.06)" },
+              color: activeMode === "exploration" ? "#0f172a" : "rgba(255,255,255,0.72)",
+              "&:hover": {
+                bgcolor: activeMode === "exploration" ? "#c9adff" : "rgba(255,255,255,0.08)",
+                color: activeMode === "exploration" ? "#0f172a" : "white",
+              },
             }}
           >
             探索中樞
-            {hasUnreadExploration && activeMode !== "exploration" && (
+            {hasRestReadyActivity && activeMode !== "exploration" && (
               <span
                 className="status-orb-pulse"
                 style={{
@@ -264,7 +306,7 @@ export function App() {
           </Button>
         </Box>
 
-        {/* Compact player self-binding bar */}
+        {/* Compact player self-binding bar for personal turn alerts */}
         {role === "PLAYER" && partyChoices.length > 0 && (
           <Box sx={{ mt: 0.7 }}>
             {!pickerOpen ? (
@@ -282,7 +324,8 @@ export function App() {
                   borderRadius: 99,
                   cursor: "pointer",
                   bgcolor: boundChar ? "rgba(56,189,248,0.12)" : "rgba(251,191,36,0.14)",
-                  border: boundChar ? "1px solid rgba(56,189,248,0.3)" : "1px solid rgba(251,191,36,0.35)",
+                  border: boundChar ? "1px solid rgba(56,189,248,0.32)" : "1px solid rgba(251,191,36,0.38)",
+                  "&:hover": { filter: "brightness(1.12)" },
                 }}
               >
                 <Stack direction="row" alignItems="center" spacing={0.75} sx={{ minWidth: 0 }}>
@@ -292,10 +335,10 @@ export function App() {
                     <PersonPinRoundedIcon sx={{ fontSize: 16, color: "#fcd34d" }} />
                   )}
                   <Typography sx={{ fontSize: 11, fontWeight: "bold", color: boundChar ? "#7dd3fc" : "#fcd34d" }} noWrap>
-                    {boundChar ? `我的角色：${boundChar.name}` : "點此綁定你的冒險角色"}
+                    {boundChar ? `我的角色：${boundChar.name}` : "綁定角色以啟用回合提醒"}
                   </Typography>
                 </Stack>
-                <Typography sx={{ fontSize: 10, color: "rgba(255,255,255,0.5)", flexShrink: 0 }}>
+                <Typography sx={{ fontSize: 10, color: "rgba(255,255,255,0.55)", flexShrink: 0 }}>
                   切換
                 </Typography>
               </Stack>
@@ -318,6 +361,7 @@ export function App() {
                       fontWeight: "bold",
                       bgcolor: boundTokenId === ch.id ? "#38bdf8" : "rgba(255,255,255,0.08)",
                       color: boundTokenId === ch.id ? "#0f172a" : "white",
+                      "&:hover": { bgcolor: boundTokenId === ch.id ? "#7dd3fc" : "rgba(255,255,255,0.16)" },
                     }}
                   />
                 ))}

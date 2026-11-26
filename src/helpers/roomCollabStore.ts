@@ -51,13 +51,164 @@ export const TIME_PERIODS = [
 
 export const WEATHER_OPTIONS = ["晴朗", "微風", "陰天", "細雨", "暴雨", "濃霧", "降雪"] as const;
 
-export const ENV_RULE_PRESETS = [
-  { id: "dim", iconKey: "dim", label: "微光", detail: "依賴視覺的察覺檢定具有劣勢", tone: "warn" as const },
-  { id: "dark", iconKey: "dark", label: "黑暗", detail: "無黑暗視覺者陷入目盲狀態", tone: "danger" as const },
-  { id: "terrain", iconKey: "terrain", label: "困難地形", detail: "每移動 1 呎需消耗 2 呎移動力", tone: "warn" as const },
-  { id: "wind", iconKey: "wind", label: "強風", detail: "遠程武器攻擊與聽覺察覺具劣勢", tone: "info" as const },
-  { id: "holy", iconKey: "holy", label: "神聖", detail: "不死生物與邪魔受區域壓制", tone: "buff" as const },
-  { id: "antimagic", iconKey: "antimagic", label: "反魔", detail: "區域內無法施法且魔法暫時失效", tone: "danger" as const },
+export interface OfficialEnvPreset {
+  id: string;
+  group: "光照與遮蔽" | "地形與空間" | "氣候與災害" | "魔法領域";
+  iconKey: string;
+  label: string;
+  detail: string;
+  tone: "info" | "warn" | "danger" | "buff";
+}
+
+export const ENV_RULE_PRESETS: OfficialEnvPreset[] = [
+  // Light & Obscurement
+  {
+    id: "dim-light",
+    group: "光照與遮蔽",
+    iconKey: "dim",
+    label: "微光光照",
+    detail: "造成輕度遮蔽，依賴視覺的感知察覺檢定具有劣勢。",
+    tone: "warn",
+  },
+  {
+    id: "darkness",
+    group: "光照與遮蔽",
+    iconKey: "dark",
+    label: "完全黑暗",
+    detail: "造成重度遮蔽，無黑暗視覺或盲視者視同陷入目盲狀態。",
+    tone: "danger",
+  },
+  {
+    id: "lightly-obscured",
+    group: "光照與遮蔽",
+    iconKey: "fog",
+    label: "輕度遮蔽",
+    detail: "薄霧、稀疏枝葉或黃昏陰影，依賴視覺的察覺檢定具劣勢。",
+    tone: "warn",
+  },
+  {
+    id: "heavily-obscured",
+    group: "光照與遮蔽",
+    iconKey: "smoke",
+    label: "重度遮蔽",
+    detail: "濃霧、濃煙或茂密叢林，視線完全受阻，視同陷入目盲狀態。",
+    tone: "danger",
+  },
+  // Terrain & Space
+  {
+    id: "difficult-terrain",
+    group: "地形與空間",
+    iconKey: "terrain",
+    label: "困難地形",
+    detail: "瓦礫、泥濘或陡坡，每移動 1 呎需額外消耗 1 呎移動力。",
+    tone: "warn",
+  },
+  {
+    id: "slippery-ice",
+    group: "地形與空間",
+    iconKey: "ice",
+    label: "濕滑冰面",
+    detail: "視同困難地形，首次進入或在其上移動需通過 DC 10 敏捷體操檢定否則倒地。",
+    tone: "info",
+  },
+  {
+    id: "underwater",
+    group: "地形與空間",
+    iconKey: "water",
+    label: "水下作戰",
+    detail: "無游泳速度者近戰非穿刺攻擊具劣勢，遠程武器逾常規射程自動失手，全體具火焰抗性。",
+    tone: "info",
+  },
+  {
+    id: "squeezing",
+    group: "地形與空間",
+    iconKey: "squeeze",
+    label: "狹窄擠壓",
+    detail: "穿過小一體型空間時移動力消耗加倍，攻擊檢定與敏捷豁免具劣勢，受擊具優勢。",
+    tone: "warn",
+  },
+  {
+    id: "high-altitude",
+    group: "地形與空間",
+    iconKey: "altitude",
+    label: "高空稀薄",
+    detail: "海拔超過一萬呎，未適應者每小時旅行視同兩小時計算。",
+    tone: "info",
+  },
+  // Weather & Hazards
+  {
+    id: "strong-wind",
+    group: "氣候與災害",
+    iconKey: "wind",
+    label: "強風呼嘯",
+    detail: "遠程武器攻擊具劣勢，依賴聽覺的察覺檢定具劣勢，驅散霧氣並熄滅無遮蔽火苗。",
+    tone: "info",
+  },
+  {
+    id: "heavy-rain",
+    group: "氣候與災害",
+    iconKey: "rain",
+    label: "傾盆暴雨",
+    detail: "造成輕度遮蔽並熄滅露天火焰，依賴視覺與聽覺的察覺檢定皆具劣勢。",
+    tone: "info",
+  },
+  {
+    id: "extreme-cold",
+    group: "氣候與災害",
+    iconKey: "cold",
+    label: "極度嚴寒",
+    detail: "缺乏抗性或防寒裝備者，每小時需通過 DC 10 體質豁免否則獲得 1 級力竭。",
+    tone: "danger",
+  },
+  {
+    id: "extreme-heat",
+    group: "氣候與災害",
+    iconKey: "heat",
+    label: "酷熱高溫",
+    detail: "無抗性或充足飲水者，每小時需通過體質豁免否則獲得 1 級力竭，穿中重甲具劣勢。",
+    tone: "danger",
+  },
+  {
+    id: "toxic-miasma",
+    group: "氣候與災害",
+    iconKey: "poison",
+    label: "毒霧瘴氣",
+    detail: "在區域內開始回合或首次進入時需進行體質豁免，失敗則陷入中毒狀態。",
+    tone: "danger",
+  },
+  // Magical Zones
+  {
+    id: "antimagic-field",
+    group: "魔法領域",
+    iconKey: "antimagic",
+    label: "反魔力場",
+    detail: "區域內無法施法或啟動魔法物品，既有法術效果與召喚物暫時受到壓制。",
+    tone: "danger",
+  },
+  {
+    id: "wild-magic",
+    group: "魔法領域",
+    iconKey: "wild",
+    label: "狂野魔法",
+    detail: "施展一環或更高環階法術時，魔法能量極不穩定，可能觸發狂野魔法浪湧。",
+    tone: "warn",
+  },
+  {
+    id: "hallowed-ground",
+    group: "魔法領域",
+    iconKey: "holy",
+    label: "神聖領域",
+    detail: "天界、元素、妖精、邪魔與不死生物無法進入，且區域內盟友免疫魅惑與恐慌。",
+    tone: "buff",
+  },
+  {
+    id: "desecrated-ground",
+    group: "魔法領域",
+    iconKey: "unholy",
+    label: "褻瀆領域",
+    detail: "不死生物在區域內進行攻擊檢定與豁免檢定時具有優勢。",
+    tone: "danger",
+  },
 ];
 
 export interface ExplorationTimer {
@@ -83,35 +234,10 @@ export interface SceneEnvRule {
   tone: "info" | "warn" | "danger" | "buff";
 }
 
-export interface ProgressClock {
-  id: string;
-  name: string;
-  segments: 4 | 6 | 8 | 12;
-  filled: number;
-  color: string;
-}
-
-export type RollAdvantageMode = "normal" | "advantage" | "disadvantage";
-export type GroupCheckResolution = "individual" | "group";
-
-export interface GroupCheckResult {
-  raw: number;
-  rolls?: number[];
-  total: number;
-}
-
-export interface GroupCheckState {
-  active: boolean;
-  checkId: string;
-  typeId: string;
-  label: string;
-  customTitle: string;
-  kind: "skill" | "save";
-  dc: number;
-  hideDc: boolean;
-  advantageMode: RollAdvantageMode;
-  resolutionMode: GroupCheckResolution;
-  results: Record<string, GroupCheckResult>;
+export interface CampRestState {
+  restType: "short" | "long";
+  readyTokenIds: string[];
+  advanceClock: boolean;
 }
 
 export interface RoomCollabState {
@@ -122,8 +248,8 @@ export interface RoomCollabState {
   timers: ExplorationTimer[];
   deadlines: StoryDeadline[];
   envRules: SceneEnvRule[];
-  clocks: ProgressClock[];
-  groupCheck: GroupCheckState;
+  campRest: CampRestState;
+  showMapBadges: boolean;
 }
 
 export const DEFAULT_COLLAB_STATE: RoomCollabState = {
@@ -134,41 +260,150 @@ export const DEFAULT_COLLAB_STATE: RoomCollabState = {
   timers: [],
   deadlines: [],
   envRules: [],
-  clocks: [],
-  groupCheck: {
-    active: false,
-    checkId: "",
-    typeId: "stealth",
-    label: "隱匿",
-    customTitle: "",
-    kind: "skill",
-    dc: 12,
-    hideDc: true,
-    advantageMode: "normal",
-    resolutionMode: "individual",
-    results: {},
+  campRest: {
+    restType: "short",
+    readyTokenIds: [],
+    advanceClock: true,
   },
+  showMapBadges: false,
 };
+
+// Rehydrate compact environment preset ids back into full rule objects
+function rehydrateEnvRules(rawList: unknown): SceneEnvRule[] {
+  if (!Array.isArray(rawList)) return [];
+  const result: SceneEnvRule[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Partial<SceneEnvRule>;
+    const preset = ENV_RULE_PRESETS.find(
+      (p) =>
+        (item.id && p.id === item.id) ||
+        (item.label && p.label === item.label) ||
+        (item.iconKey && p.iconKey === item.iconKey)
+    );
+    if (preset) {
+      result.push({
+        id: preset.id,
+        iconKey: preset.iconKey,
+        label: preset.label,
+        detail: preset.detail,
+        tone: preset.tone,
+      });
+    } else if (item.id && item.label) {
+      result.push({
+        id: item.id,
+        iconKey: item.iconKey,
+        label: item.label,
+        detail: item.detail || "",
+        tone: item.tone || "info",
+      });
+    }
+  }
+  return result;
+}
+
+// Shrink legacy uncompressed base64 custom icons to free room metadata space
+function shrinkDataUrl(dataUrl: string, size = 48): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        const scale = Math.max(size / img.width, size / img.height);
+        const w = img.width * scale;
+        const h = img.height * scale;
+        ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+        resolve(canvas.toDataURL("image/webp", 0.6));
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
 
 export function parseCollabState(meta: Metadata): RoomCollabState {
   const saved = meta[COLLAB_META_KEY] as Partial<RoomCollabState> | undefined;
-  if (!saved) return { ...DEFAULT_COLLAB_STATE };
+  if (!saved || typeof saved !== "object") return { ...DEFAULT_COLLAB_STATE };
   return {
-    ...DEFAULT_COLLAB_STATE,
-    ...saved,
+    day: typeof saved.day === "number" ? saved.day : DEFAULT_COLLAB_STATE.day,
+    timeIndex: typeof saved.timeIndex === "number" ? saved.timeIndex : DEFAULT_COLLAB_STATE.timeIndex,
+    weatherIndex: typeof saved.weatherIndex === "number" ? saved.weatherIndex : DEFAULT_COLLAB_STATE.weatherIndex,
+    elapsedMinutes: typeof saved.elapsedMinutes === "number" ? saved.elapsedMinutes : DEFAULT_COLLAB_STATE.elapsedMinutes,
     timers: Array.isArray(saved.timers) ? saved.timers : [],
     deadlines: Array.isArray(saved.deadlines) ? saved.deadlines : [],
-    envRules: Array.isArray(saved.envRules) ? saved.envRules : [],
-    clocks: Array.isArray(saved.clocks) ? saved.clocks : [],
-    groupCheck: {
-      ...DEFAULT_COLLAB_STATE.groupCheck,
-      ...(saved.groupCheck || {}),
+    envRules: rehydrateEnvRules(saved.envRules),
+    campRest: {
+      restType: saved.campRest?.restType === "long" ? "long" : "short",
+      readyTokenIds: Array.isArray(saved.campRest?.readyTokenIds) ? saved.campRest.readyTokenIds : [],
+      advanceClock: saved.campRest?.advanceClock !== false,
     },
+    showMapBadges: Boolean(saved.showMapBadges),
   };
 }
 
 export async function saveCollabState(next: RoomCollabState): Promise<void> {
-  await OBR.room.setMetadata({ [COLLAB_META_KEY]: next });
+  const compactEnvRules = next.envRules.map((rule) => {
+    const preset = ENV_RULE_PRESETS.find((p) => p.id === rule.id || p.label === rule.label);
+    return preset ? { id: preset.id } : rule;
+  });
+
+  // Build strict payload without any legacy null properties
+  const cleanPayload = {
+    day: next.day,
+    timeIndex: next.timeIndex,
+    weatherIndex: next.weatherIndex,
+    elapsedMinutes: next.elapsedMinutes,
+    timers: next.timers,
+    deadlines: next.deadlines,
+    envRules: compactEnvRules,
+    campRest: {
+      restType: next.campRest.restType,
+      readyTokenIds: next.campRest.readyTokenIds,
+      advanceClock: next.campRest.advanceClock,
+    },
+    showMapBadges: Boolean(next.showMapBadges),
+  };
+
+  const customKey = getPluginId("customStatuses");
+  const updates: Record<string, unknown> = {
+    [COLLAB_META_KEY]: cleanPayload,
+  };
+
+  try {
+    const roomMeta = await OBR.room.getMetadata();
+
+    const rawCustom = roomMeta[customKey];
+    if (Array.isArray(rawCustom) && JSON.stringify(rawCustom).length > 3500) {
+      const shrunk = await Promise.all(
+        rawCustom.map(async (entry: any) => {
+          if (
+            entry &&
+            typeof entry.iconUrl === "string" &&
+            entry.iconUrl.startsWith("data:image/") &&
+            entry.iconUrl.length > 1200
+          ) {
+            const smaller = await shrinkDataUrl(entry.iconUrl, 48);
+            return { ...entry, iconUrl: smaller };
+          }
+          return entry;
+        })
+      );
+      updates[customKey] = shrunk;
+    }
+
+    await OBR.room.setMetadata(updates);
+  } catch (err) {
+    console.error("Failed to update room metadata", err);
+  }
 }
 
 export function getBoundTokenId(): string | null {

@@ -122,3 +122,32 @@ input[type="number"] {
 .toast-marquee-track:hover {
   animation-play-state: paused;
 }
+@keyframes slideCrossFade {
+  0% {
+    opacity: 0;
+    transform: scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.slide-fade-in {
+  animation: slideCrossFade 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes portraitRiseIn {
+  0% {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.portrait-rise-in {
+  animation: portraitRiseIn 0.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}

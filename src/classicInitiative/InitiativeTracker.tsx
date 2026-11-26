@@ -12,7 +12,8 @@ import BoltRoundedIcon from "@mui/icons-material/BoltRounded";
 import CloseIcon from "@mui/icons-material/Close";
 import MoreVertRoundedIcon from "@mui/icons-material/MoreVertRounded";
 import GroupsRoundedIcon from "@mui/icons-material/GroupsRounded";
-import TerrainRoundedIcon from "@mui/icons-material/TerrainRounded";
+import UndoRoundedIcon from "@mui/icons-material/UndoRounded";
+import LensBlurRoundedIcon from "@mui/icons-material/LensBlurRounded";
 
 import Stack from "@mui/material/Stack";
 import IconButton from "@mui/material/IconButton";
@@ -28,7 +29,7 @@ import { useTheme } from "@mui/material";
 
 import OBR, { isImage, Item, Metadata } from "@owlbear-rodeo/sdk";
 
-import { InitiativeItem, TokenStatus } from "../components/InitiativeItem";
+import { InitiativeItem, TokenStatus, cleanTokenStatus } from "../components/InitiativeItem";
 import { InitiativeListItem } from "./InitiativeListItem";
 import { CustomStatusDef } from "../helpers/statusConfig";
 import { getPluginId } from "../helpers/getPluginId";
@@ -70,8 +71,10 @@ import {
   DEFAULT_COLLAB_STATE,
   RoomCollabState,
   parseCollabState,
+  saveCollabState,
 } from "../helpers/roomCollabStore";
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
+import { EnvIcon } from "../components/EnvIcon";
 import {
   getSoundMuted,
   setSoundMuted,
@@ -89,6 +92,17 @@ interface CombatEventEntry {
   count: number;
   duration: number;
   active: boolean;
+  lastActiveTime?: number;
+}
+
+interface TurnSnapshot {
+  roundCount: number;
+  events: CombatEventEntry[];
+  tokens: Array<{
+    id: string;
+    active: boolean;
+    statuses: TokenStatus[];
+  }>;
 }
 
 interface InitiativeMetaShape {
@@ -141,10 +155,12 @@ export function InitiativeTracker({
   const [eventCountDraft, setEventCountDraft] = useState<number>(20);
   const [eventDurDraft, setEventDurDraft] = useState<number>(-1);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [undoStack, setUndoStack] = useState<TurnSnapshot[]>([]);
 
   const selection = useSelection();
   const prevHashRef = useRef<string>("");
   const tipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
     const handleSceneMetadataChange = (sceneMetadata: Metadata) => {
@@ -174,7 +190,7 @@ export function InitiativeTracker({
   useEffect(() => {
     const handleItemsChange = async (items: Item[]) => {
       const combatList: InitiativeItem[] = [];
-      const ongoingDailyList: InitiativeItem[] = [];
+      const partyCandidates: Array<{ entry: InitiativeItem; isPlayerCat: boolean }> = [];
       const nextSheets: Record<string, CharacterSheetSnapshot> = {};
       let currentActiveItem: Item | null = null;
       const pluginId = getPluginId("metadata");
@@ -202,23 +218,21 @@ export function InitiativeTracker({
           if (metadata.active) currentActiveItem = item;
         }
 
+        // Daily mode strictly collects the adventuring party from character sheet category
         if (isCharOrMount) {
           const rawMeta = (item.metadata || {}) as Record<string, any>;
           if (Object.keys(rawMeta).some((k) => k.startsWith("eu.armindo.embers"))) continue;
           const snap = nextSheets[item.id] || extractCharacterSnapshot(item);
           nextSheets[item.id] = snap;
+          if (!snap.hasSheet || snap.sheetPermission !== "edit") continue;
+
           const statuses: TokenStatus[] = Array.isArray(metadata?.statuses)
             ? metadata.statuses.filter((s: TokenStatus) => s.duration !== 0)
             : [];
-          const isPlayerToken = snap.hasSheet && snap.sheetPermission === "edit";
-          const hasOngoingEffects =
-            statuses.length > 0 ||
-            Boolean(snap.concentratingSpell) ||
-            Boolean(snap.activeFormName) ||
-            snap.exhaustion > 0;
 
-          if (isPlayerToken || (role === "GM" && hasOngoingEffects)) {
-            ongoingDailyList.push({
+          partyCandidates.push({
+            isPlayerCat: snap.sheetCategory === "player",
+            entry: {
               id: item.id,
               count: metadata?.count || "0",
               url: item.image.url,
@@ -229,10 +243,15 @@ export function InitiativeTracker({
               group: 0,
               groupIndex: 0,
               statuses,
-            });
-          }
+            },
+          });
         }
       }
+
+      const hasExplicitParty = partyCandidates.some((c) => c.isPlayerCat);
+      const ongoingDailyList = (
+        hasExplicitParty ? partyCandidates.filter((c) => c.isPlayerCat) : partyCandidates
+      ).map((c) => c.entry);
 
       const hash = JSON.stringify({ combatList, ongoingDailyList, nextSheets });
       if (prevHashRef.current === hash) return;
@@ -260,9 +279,57 @@ export function InitiativeTracker({
     return OBR.scene.items.onChange(handleItemsChange);
   }, [role]);
 
+  const order = useOrder();
+  const sortedTokens = sortFromOrder(initiativeItems, order);
+
+  type UnifiedEntry =
+    | { kind: "token"; countNum: number; token: InitiativeItem }
+    | { kind: "event"; countNum: number; event: CombatEventEntry };
+
+  const unifiedEntries: UnifiedEntry[] = [
+    ...sortedTokens.map((token) => ({
+      kind: "token" as const,
+      countNum: parseFloat(token.count) || 0,
+      token,
+    })),
+    ...combatEvents.map((event) => ({
+      kind: "event" as const,
+      countNum: event.count,
+      event,
+    })),
+  ].sort((a, b) => (sortAscending ? a.countNum - b.countNum : b.countNum - a.countNum));
+
+  // Automatically scroll sidebar so active turn stays centered in view
+  const activeEntryKey = (() => {
+    const active = unifiedEntries.find((e) =>
+      e.kind === "token" ? e.token.active : e.event.active
+    );
+    if (!active) return null;
+    return active.kind === "token" ? `tok-${active.token.id}` : `evt-${active.event.id}`;
+  })();
+
+  useEffect(() => {
+    if (listView !== "combat" || !activeEntryKey) return;
+    const el = rowRefs.current[activeEntryKey];
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [activeEntryKey, listView]);
+
   const saveCombatEvents = async (nextEvents: CombatEventEntry[]) => {
     setCombatEvents(nextEvents);
     await OBR.scene.setMetadata({ [COMBAT_EVENTS_META_KEY]: nextEvents });
+  };
+
+  const removeEnvRule = async (ruleId: string, ruleLabel: string) => {
+    if (role !== "GM") return;
+    playClickSound();
+    const next = {
+      ...collabState,
+      envRules: collabState.envRules.filter((r) => r.id !== ruleId && r.label !== ruleLabel),
+    };
+    setCollabState(next);
+    await saveCollabState(next);
   };
 
   async function handleBatchRollSelected() {
@@ -325,7 +392,9 @@ export function InitiativeTracker({
         for (const i of itemsToUpdate) {
           const meta = i.metadata[getPluginId("metadata")] as any;
           const preservedStatuses: TokenStatus[] = Array.isArray(meta?.statuses)
-            ? meta.statuses.filter((s: TokenStatus) => s.duration < 0 || s.unit === "minute")
+            ? meta.statuses
+                .filter((s: TokenStatus) => s.duration < 0 || s.unit === "minute")
+                .map(cleanTokenStatus)
             : [];
           if (preservedStatuses.length > 0) {
             i.metadata[getPluginId("metadata")] = { statuses: preservedStatuses };
@@ -338,33 +407,27 @@ export function InitiativeTracker({
     saveCombatEvents([]);
     updateRoundCount(1, setRoundCount);
     removeLabel();
+    setUndoStack([]);
     setConfirmClear(false);
     setMenuAnchorEl(null);
     OBR.notification.show(`戰鬥結束，共進行 ${roundCount} 輪，已保留長效狀態`, "INFO").catch(() => {});
   }
 
-  const order = useOrder();
-  const sortedTokens = sortFromOrder(initiativeItems, order);
-
-  type UnifiedEntry =
-    | { kind: "token"; countNum: number; token: InitiativeItem }
-    | { kind: "event"; countNum: number; event: CombatEventEntry };
-
-  const unifiedEntries: UnifiedEntry[] = [
-    ...sortedTokens.map((token) => ({
-      kind: "token" as const,
-      countNum: parseFloat(token.count) || 0,
-      token,
-    })),
-    ...combatEvents.map((event) => ({
-      kind: "event" as const,
-      countNum: event.count,
-      event,
-    })),
-  ].sort((a, b) => (sortAscending ? a.countNum - b.countNum : b.countNum - a.countNum));
-
   function applyTurnTransition(targetIndex: number, shouldDecrement: boolean) {
     if (unifiedEntries.length === 0) return;
+
+    // Record pre-transition snapshot so accidental turn skips can be undone
+    const snapshot: TurnSnapshot = {
+      roundCount,
+      events: combatEvents.map((e) => ({ ...e })),
+      tokens: sortedTokens.map((t) => ({
+        id: t.id,
+        active: t.active,
+        statuses: (t.statuses || []).map((s) => ({ ...s })),
+      })),
+    };
+    setUndoStack((prev) => [...prev.slice(-2), snapshot]);
+
     const safeIdx = ((targetIndex % unifiedEntries.length) + unifiedEntries.length) % unifiedEntries.length;
     const target = unifiedEntries[safeIdx];
     const now = Date.now();
@@ -372,19 +435,24 @@ export function InitiativeTracker({
     const nextEvents = combatEvents
       .map((ev) => {
         const nextDur = shouldDecrement && ev.duration > 0 ? ev.duration - 1 : ev.duration;
-        return {
-          ...ev,
+        const isNowActive = target.kind === "event" && target.event.id === ev.id;
+        const updated: CombatEventEntry = {
+          id: ev.id,
+          name: ev.name,
+          count: ev.count,
           duration: nextDur,
-          active: target.kind === "event" && target.event.id === ev.id,
+          active: isNowActive,
         };
+        if (isNowActive) {
+          updated.lastActiveTime = now;
+        } else if (ev.lastActiveTime !== undefined) {
+          updated.lastActiveTime = ev.lastActiveTime;
+        }
+        return updated;
       })
       .filter((ev) => ev.duration !== 0);
 
     saveCombatEvents(nextEvents);
-
-    if (target.kind === "event") {
-      OBR.notification.show(`事件觸發：${target.event.name}`, "WARNING").catch(() => {});
-    }
 
     const activeTokenId = target.kind === "token" ? target.token.id : null;
     if (activeTokenId) {
@@ -411,12 +479,54 @@ export function InitiativeTracker({
                     ? { ...status, duration: status.duration - 1 }
                     : status
                 )
-                .filter((status) => status.duration !== 0);
+                .filter((status) => status.duration !== 0)
+                .map(cleanTokenStatus);
             }
           }
         }
       }
     );
+  }
+
+  async function handleUndoTurnTransition() {
+    if (role !== "GM" || undoStack.length === 0) return;
+    playClickSound();
+    const snap = undoStack[undoStack.length - 1];
+    setUndoStack((prev) => prev.slice(0, -1));
+
+    updateRoundCount(snap.roundCount, setRoundCount);
+    broadcastRoundChangeEventMessage(snap.roundCount);
+    await saveCombatEvents(snap.events);
+
+    const tokenIds = snap.tokens.map((t) => t.id);
+    if (tokenIds.length > 0) {
+      await OBR.scene.items.updateItems(tokenIds, (items) => {
+        for (const item of items) {
+          const saved = snap.tokens.find((t) => t.id === item.id);
+          const meta = item.metadata[getPluginId("metadata")];
+          if (saved && isMetadata(meta)) {
+            meta.active = saved.active;
+            meta.statuses = saved.statuses.map(cleanTokenStatus);
+            if (saved.active) {
+              meta.lastActiveTime = Date.now();
+            }
+          }
+        }
+      });
+    }
+
+    OBR.notification.show(`已復原至第 ${snap.roundCount} 輪前一步狀態`, "INFO").catch(() => {});
+  }
+
+  async function handleToggleMapBadges() {
+    if (role !== "GM") return;
+    playClickSound();
+    const nextState: RoomCollabState = {
+      ...collabState,
+      showMapBadges: !collabState.showMapBadges,
+    };
+    setCollabState(nextState);
+    await saveCollabState(nextState);
   }
 
   function handleResetInitiative() {
@@ -519,86 +629,60 @@ export function InitiativeTracker({
 
   return (
     <Box sx={{ position: "relative", height: "100%", display: "flex", flexDirection: "column" }}>
-      {/* Single ultra-compact control bar freeing maximum vertical space for unit list */}
+      {/* Single compact toolbar */}
       <Stack
         direction="row"
         alignItems="center"
         justifyContent="space-between"
         sx={{ px: 1.5, pb: 0.75, borderBottom: "1px solid rgba(255,255,255,0.08)", flexShrink: 0 }}
       >
-        <Stack direction="row" alignItems="center" spacing={0.6} sx={{ minWidth: 0, overflow: "hidden" }}>
-          <Chip
-            size="small"
-            label={showingDaily ? "日常" : "戰鬥"}
-            onClick={() => {
-              playClickSound();
-              setListView((p) => (p === "combat" ? "daily" : "combat"));
-            }}
-            sx={{
-              height: 24,
-              fontSize: 11,
-              fontWeight: 900,
-              bgcolor: showingDaily ? "rgba(52,211,153,0.22)" : "rgba(187,153,255,0.22)",
-              color: showingDaily ? "#34d399" : "#bb99ff",
-              flexShrink: 0,
-            }}
-          />
-
-          {/* Compact environment rule indicator icons with portal hover cards */}
-          {collabState.envRules.length > 0 && (
-            <Stack direction="row" spacing={0.4} alignItems="center">
-              {collabState.envRules.map((rule) => {
-                const color =
-                  rule.tone === "danger"
-                    ? "#fb7185"
-                    : rule.tone === "warn"
-                    ? "#fbbf24"
-                    : rule.tone === "buff"
-                    ? "#34d399"
-                    : "#38bdf8";
-                return (
-                  <FloatingHoverCard
-                    key={rule.id}
-                    cardWidth={200}
-                    content={
-                      <Box>
-                        <Typography sx={{ fontSize: 12, fontWeight: 900, color }}>{rule.label}</Typography>
-                        <Typography sx={{ fontSize: 11, color: "#cbd5e1", mt: 0.25 }}>
-                          {rule.detail || "場景環境效果作用中"}
-                        </Typography>
-                      </Box>
-                    }
-                  >
-                    <Box
-                      sx={{
-                        width: 24,
-                        height: 24,
-                        borderRadius: "50%",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        bgcolor: `${color}22`,
-                        border: `1px solid ${color}55`,
-                        color,
-                      }}
-                    >
-                      <TerrainRoundedIcon sx={{ fontSize: 14 }} />
-                    </Box>
-                  </FloatingHoverCard>
-                );
-              })}
-            </Stack>
-          )}
-        </Stack>
+        <Chip
+          size="small"
+          label={showingDaily ? "日常小隊" : "戰鬥"}
+          onClick={() => {
+            playClickSound();
+            setListView((p) => (p === "combat" ? "daily" : "combat"));
+          }}
+          sx={{
+            height: 24,
+            fontSize: 11,
+            fontWeight: 900,
+            bgcolor: showingDaily ? "rgba(52,211,153,0.22)" : "rgba(187,153,255,0.22)",
+            color: showingDaily ? "#34d399" : "#bb99ff",
+            "&:hover": {
+              bgcolor: showingDaily ? "rgba(52,211,153,0.34)" : "rgba(187,153,255,0.34)",
+            },
+            flexShrink: 0,
+          }}
+        />
 
         <Stack direction="row" alignItems="center" spacing={0.25} sx={{ flexShrink: 0 }}>
           {role === "GM" && (
             <>
+              {undoStack.length > 0 && (
+                <FloatingHoverCard
+                  cardWidth={155}
+                  content={`復原上一步切回合與狀態，可還原 ${undoStack.length} 步`}
+                >
+                  <IconButton
+                    size="small"
+                    onClick={handleUndoTurnTransition}
+                    sx={{ color: "#34d399", "&:hover": { bgcolor: "rgba(52,211,153,0.16)" } }}
+                  >
+                    <UndoRoundedIcon fontSize="small" />
+                  </IconButton>
+                </FloatingHoverCard>
+              )}
+
               <FloatingHoverCard
                 cardWidth={170}
-                content={`框選地圖棋子一鍵擲先攻（目前：${groupRollMode ? "同組共用" : "各自擲骰"}）`}
+                content={`框選地圖棋子一鍵擲先攻，目前模式：${groupRollMode ? "同組共用" : "各自擲骰"}`}
               >
-                <IconButton size="small" onClick={handleBatchRollSelected} sx={{ color: "#bb99ff" }}>
+                <IconButton
+                  size="small"
+                  onClick={handleBatchRollSelected}
+                  sx={{ color: "#bb99ff", "&:hover": { bgcolor: "rgba(187,153,255,0.16)" } }}
+                >
                   <CasinoRoundedIcon fontSize="small" />
                 </IconButton>
               </FloatingHoverCard>
@@ -610,7 +694,7 @@ export function InitiativeTracker({
                     playClickSound();
                     setEventModalOpen(true);
                   }}
-                  sx={{ color: "#fbbf24" }}
+                  sx={{ color: "#fbbf24", "&:hover": { bgcolor: "rgba(251,191,36,0.16)" } }}
                 >
                   <BoltRoundedIcon fontSize="small" />
                 </IconButton>
@@ -619,7 +703,7 @@ export function InitiativeTracker({
               <SettingsButton />
 
               <FloatingHoverCard cardWidth={120} content="排序並回到首位">
-                <IconButton size="small" onClick={handleSortClick}>
+                <IconButton size="small" onClick={handleSortClick} sx={{ "&:hover": { bgcolor: "rgba(255,255,255,0.1)" } }}>
                   <Icon>
                     {sortAscending ? (
                       <SortAscendingIcon darkMode={themeIsDark} />
@@ -632,21 +716,89 @@ export function InitiativeTracker({
             </>
           )}
 
-          {/* Overflow settings menu bundling secondary switches cleanly */}
           <IconButton
             size="small"
             onClick={(e) => {
               playClickSound();
               setMenuAnchorEl(e.currentTarget);
             }}
-            sx={{ color: "rgba(255,255,255,0.75)" }}
+            sx={{ color: "rgba(255,255,255,0.78)", "&:hover": { bgcolor: "rgba(255,255,255,0.1)" } }}
           >
             <MoreVertRoundedIcon fontSize="small" />
           </IconButton>
         </Stack>
       </Stack>
 
-      {/* Secondary tools popover menu */}
+      {/* Dedicated transparent wrapping row for all active environment icons */}
+      {collabState.envRules.length > 0 && (
+        <Stack
+          direction="row"
+          spacing={0.6}
+          flexWrap="wrap"
+          useFlexGap
+          sx={{
+            px: 1.5,
+            py: 0.75,
+            borderBottom: "1px solid rgba(255,255,255,0.07)",
+            flexShrink: 0,
+          }}
+        >
+          {collabState.envRules.map((rule) => {
+            const color =
+              rule.tone === "danger"
+                ? "#fb7185"
+                : rule.tone === "warn"
+                ? "#fbbf24"
+                : rule.tone === "buff"
+                ? "#34d399"
+                : "#38bdf8";
+            return (
+              <FloatingHoverCard
+                key={`${rule.id}-${rule.label}`}
+                cardWidth={210}
+                content={
+                  <Box>
+                    <Typography sx={{ fontSize: 12, fontWeight: 900, color }}>{rule.label}</Typography>
+                    <Typography sx={{ fontSize: 11, color: "#cbd5e1", mt: 0.25 }}>
+                      {rule.detail || "場景環境效果作用中"}
+                    </Typography>
+                    {role === "GM" && (
+                      <Typography sx={{ fontSize: 10, color: "#fda4af", mt: 0.5, fontWeight: "bold" }}>
+                        點擊此圖標可立即關閉
+                      </Typography>
+                    )}
+                  </Box>
+                }
+              >
+                <Box
+                  onClick={() => removeEnvRule(rule.id, rule.label)}
+                  sx={{
+                    width: 26,
+                    height: 26,
+                    borderRadius: "50%",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    cursor: role === "GM" ? "pointer" : "default",
+                    bgcolor: `${color}24`,
+                    border: `1px solid ${color}60`,
+                    color,
+                    transition: "all 0.14s",
+                    "&:hover":
+                      role === "GM"
+                        ? { bgcolor: "rgba(244,63,94,0.35)", borderColor: "#fb7185", color: "#fda4af" }
+                        : {},
+                  }}
+                >
+                  <EnvIcon iconKey={rule.iconKey} size={15} />
+                </Box>
+              </FloatingHoverCard>
+            );
+          })}
+        </Stack>
+      )}
+
+      {/* Overflow settings popover */}
       <Popover
         open={Boolean(menuAnchorEl)}
         anchorEl={menuAnchorEl}
@@ -679,7 +831,14 @@ export function InitiativeTracker({
               setAutoFollow(next);
               setCameraAutoFollow(next);
             }}
-            sx={{ justifyContent: "flex-start", borderRadius: 2, fontSize: 12, fontWeight: "bold", color: autoFollow ? "#bb99ff" : "rgba(255,255,255,0.55)" }}
+            sx={{
+              justifyContent: "flex-start",
+              borderRadius: 2,
+              fontSize: 12,
+              fontWeight: "bold",
+              color: autoFollow ? "#bb99ff" : "rgba(255,255,255,0.55)",
+              "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+            }}
           >
             鏡頭跟隨：{autoFollow ? "開" : "關"}
           </Button>
@@ -694,7 +853,14 @@ export function InitiativeTracker({
               setSoundMuted(next);
               if (!next) playClickSound();
             }}
-            sx={{ justifyContent: "flex-start", borderRadius: 2, fontSize: 12, fontWeight: "bold", color: muted ? "rgba(255,255,255,0.55)" : "#7dd3fc" }}
+            sx={{
+              justifyContent: "flex-start",
+              borderRadius: 2,
+              fontSize: 12,
+              fontWeight: "bold",
+              color: muted ? "rgba(255,255,255,0.55)" : "#7dd3fc",
+              "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+            }}
           >
             介面音效：{muted ? "靜音" : "開啟"}
           </Button>
@@ -704,7 +870,14 @@ export function InitiativeTracker({
             fullWidth
             startIcon={<TipsAndUpdatesRoundedIcon fontSize="small" />}
             onClick={showTipToast}
-            sx={{ justifyContent: "flex-start", borderRadius: 2, fontSize: 12, fontWeight: "bold", color: "#fcd34d" }}
+            sx={{
+              justifyContent: "flex-start",
+              borderRadius: 2,
+              fontSize: 12,
+              fontWeight: "bold",
+              color: "#fcd34d",
+              "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+            }}
           >
             冒險小提示
           </Button>
@@ -715,12 +888,36 @@ export function InitiativeTracker({
               <Button
                 size="small"
                 fullWidth
+                startIcon={<LensBlurRoundedIcon fontSize="small" />}
+                onClick={handleToggleMapBadges}
+                sx={{
+                  justifyContent: "flex-start",
+                  borderRadius: 2,
+                  fontSize: 12,
+                  fontWeight: "bold",
+                  color: collabState.showMapBadges ? "#34d399" : "rgba(255,255,255,0.68)",
+                  "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+                }}
+              >
+                地圖狀態圓點：{collabState.showMapBadges ? "開" : "關"}
+              </Button>
+
+              <Button
+                size="small"
+                fullWidth
                 startIcon={<GroupsRoundedIcon fontSize="small" />}
                 onClick={() => {
                   playClickSound();
                   setGroupRollMode((p) => !p);
                 }}
-                sx={{ justifyContent: "flex-start", borderRadius: 2, fontSize: 12, fontWeight: "bold", color: groupRollMode ? "#fcd34d" : "rgba(255,255,255,0.75)" }}
+                sx={{
+                  justifyContent: "flex-start",
+                  borderRadius: 2,
+                  fontSize: 12,
+                  fontWeight: "bold",
+                  color: groupRollMode ? "#fcd34d" : "rgba(255,255,255,0.78)",
+                  "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+                }}
               >
                 批次模式：{groupRollMode ? "同組共用" : "各自擲骰"}
               </Button>
@@ -737,6 +934,7 @@ export function InitiativeTracker({
                   fontWeight: "bold",
                   color: confirmClear ? "#fbbf24" : "#fb7185",
                   bgcolor: confirmClear ? "rgba(251,191,36,0.16)" : "transparent",
+                  "&:hover": { bgcolor: "rgba(244,63,94,0.16)" },
                 }}
               >
                 {confirmClear ? "再點一次結束戰鬥" : "結束戰鬥並清空"}
@@ -746,11 +944,14 @@ export function InitiativeTracker({
         </Stack>
       </Popover>
 
-      {/* Spacious character list */}
+      {/* Auto-scrolling character list */}
       <Box sx={{ flex: 1, overflowY: "auto", pt: 0.9 }}>
         <HeightMonitor
           onChange={(height) => {
-            const extraChrome = 112 + (!showingDaily && advancedControls ? 58 : 0);
+            const extraChrome =
+              112 +
+              (collabState.envRules.length > 0 ? 40 : 0) +
+              (!showingDaily && advancedControls ? 58 : 0);
             const calculatedHeight = Math.min(680, Math.max(250, extraChrome + height));
             OBR.action.setHeight(calculatedHeight);
           }}
@@ -758,7 +959,7 @@ export function InitiativeTracker({
           {showingDaily ? (
             dailyItems.length === 0 ? (
               <Typography sx={{ textAlign: "center", fontSize: 12, color: "rgba(255,255,255,0.4)", py: 6 }}>
-                尚未偵測到隊伍角色
+                場景中尚未偵測到冒險小隊角色
               </Typography>
             ) : (
               <List disablePadding>
@@ -786,9 +987,13 @@ export function InitiativeTracker({
               {unifiedEntries.map((entry) => {
                 if (entry.kind === "event") {
                   const ev = entry.event;
+                  const rowKey = `evt-${ev.id}`;
                   return (
                     <Box
-                      key={`evt-${ev.id}`}
+                      key={rowKey}
+                      ref={(el: HTMLDivElement | null) => {
+                        rowRefs.current[rowKey] = el;
+                      }}
                       sx={{
                         mx: 1.25,
                         mb: 0.75,
@@ -833,18 +1038,25 @@ export function InitiativeTracker({
                 }
 
                 const item = entry.token;
+                const rowKey = `tok-${item.id}`;
                 return (
-                  <InitiativeListItem
-                    key={item.id}
-                    item={item}
-                    sheetInfo={sheetMap[item.id]}
-                    customStatuses={customStatuses}
-                    isBoundCharacter={boundTokenId === item.id}
-                    onCountChange={(newCount) => handleInitiativeCountChange(item.id, newCount)}
-                    showHidden={role === "GM"}
-                    selected={selection.includes(item.id)}
-                    role={role}
-                  />
+                  <div
+                    key={rowKey}
+                    ref={(el) => {
+                      rowRefs.current[rowKey] = el;
+                    }}
+                  >
+                    <InitiativeListItem
+                      item={item}
+                      sheetInfo={sheetMap[item.id]}
+                      customStatuses={customStatuses}
+                      isBoundCharacter={boundTokenId === item.id}
+                      onCountChange={(newCount) => handleInitiativeCountChange(item.id, newCount)}
+                      showHidden={role === "GM"}
+                      selected={selection.includes(item.id)}
+                      role={role}
+                    />
+                  </div>
                 );
               })}
             </List>
@@ -892,7 +1104,7 @@ export function InitiativeTracker({
         </Box>
       )}
 
-      {/* Lair event modal */}
+      {/* Lair event creation modal */}
       {role === "GM" && eventModalOpen && (
         <Box
           onClick={() => setEventModalOpen(false)}
@@ -944,9 +1156,9 @@ export function InitiativeTracker({
               <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ bgcolor: "rgba(0,0,0,0.25)", px: 1.5, py: 0.75, borderRadius: 99 }}>
                 <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "#fcd34d" }}>先攻順位</Typography>
                 <Stack direction="row" alignItems="center" spacing={1}>
-                  <Button size="small" onClick={() => { playClickSound(); setEventCountDraft((v) => v - 1); }} sx={{ minWidth: 26, color: "white" }}>-</Button>
+                  <Button size="small" onClick={() => { playClickSound(); setEventCountDraft((v) => v - 1); }} sx={{ minWidth: 26, color: "white", "&:hover": { bgcolor: "rgba(255,255,255,0.1)" } }}>-</Button>
                   <Typography sx={{ fontSize: 13, fontWeight: 900, fontFamily: "monospace", minWidth: 24, textAlign: "center" }}>{eventCountDraft}</Typography>
-                  <Button size="small" onClick={() => { playClickSound(); setEventCountDraft((v) => v + 1); }} sx={{ minWidth: 26, color: "white" }}>+</Button>
+                  <Button size="small" onClick={() => { playClickSound(); setEventCountDraft((v) => v + 1); }} sx={{ minWidth: 26, color: "white", "&:hover": { bgcolor: "rgba(255,255,255,0.1)" } }}>+</Button>
                 </Stack>
               </Stack>
 
@@ -959,7 +1171,15 @@ export function InitiativeTracker({
                       playClickSound();
                       setEventDurDraft((v) => (v < 0 ? 3 : -1));
                     }}
-                    sx={{ borderRadius: 99, fontSize: 11, fontWeight: "bold", minWidth: 46, bgcolor: "rgba(255,255,255,0.08)", color: eventDurDraft < 0 ? "#34d399" : "#7dd3fc" }}
+                    sx={{
+                      borderRadius: 99,
+                      fontSize: 11,
+                      fontWeight: "bold",
+                      minWidth: 46,
+                      bgcolor: "rgba(255,255,255,0.08)",
+                      color: eventDurDraft < 0 ? "#34d399" : "#7dd3fc",
+                      "&:hover": { bgcolor: "rgba(255,255,255,0.16)" },
+                    }}
                   >
                     {eventDurDraft < 0 ? "常駐" : `${eventDurDraft} 輪`}
                   </Button>
@@ -977,7 +1197,15 @@ export function InitiativeTracker({
                 size="small"
                 onClick={handleAddCombatEvent}
                 disabled={!eventNameDraft.trim()}
-                sx={{ borderRadius: 99, py: 0.85, bgcolor: "#fbbf24", color: "#0f172a", fontWeight: 900, fontSize: 12 }}
+                sx={{
+                  borderRadius: 99,
+                  py: 0.85,
+                  bgcolor: "#fbbf24",
+                  color: "#0f172a",
+                  fontWeight: 900,
+                  fontSize: 12,
+                  "&:hover": { bgcolor: "#fcd34d" },
+                }}
               >
                 加入先攻列
               </Button>

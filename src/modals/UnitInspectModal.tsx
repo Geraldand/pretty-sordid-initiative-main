@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useMemo } from "react";
 import OBR, { isImage, Item } from "@owlbear-rodeo/sdk";
 import {
   Box,
@@ -8,40 +8,50 @@ import {
   Chip,
   Button,
   IconButton,
-  Tooltip,
 } from "@mui/material";
 import CloseIcon from "@mui/icons-material/Close";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import CasinoRoundedIcon from "@mui/icons-material/CasinoRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import CenterFocusStrongRoundedIcon from "@mui/icons-material/CenterFocusStrongRounded";
+import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
 import { getPluginId } from "../helpers/getPluginId";
 import {
+  StatusDurationUnit,
   StatusTone,
   TokenStatus,
   formatStatusDuration,
+  cleanTokenStatus,
 } from "../components/InitiativeItem";
 import {
+  DEFAULT_STATUSES,
   CustomStatusDef,
   STATUS_TONE_STYLES,
   findStatusDef,
 } from "../helpers/statusConfig";
 import { StatusIcon } from "../components/StatusIcon";
+import { FloatingHoverCard } from "../components/FloatingHoverCard";
 import {
   CharacterSheetSnapshot,
-  TurnEconomyState,
-  DEFAULT_TURN_ECONOMY,
   extractCharacterSnapshot,
   getFuzzyHealthStatus,
   clearCharacterConcentration,
   updateCharacterDeathSaves,
   rollD20WithBonus,
 } from "../helpers/characterSheetBridge";
-import { playClickSound } from "../helpers/sound";
+import { playClickSound, playRollSound } from "../helpers/sound";
 import { panToItem } from "../helpers/findItem";
 import { openStatusWorkshopModal } from "../settings/SettingsButton";
 
 export const UNIT_INSPECT_MODAL_ID = getPluginId("unit-inspect-modal");
+
+const QUICK_DURATIONS: Array<{ label: string; duration: number; unit: StatusDurationUnit }> = [
+  { label: "1回", duration: 1, unit: "round" },
+  { label: "3回", duration: 3, unit: "round" },
+  { label: "10分", duration: 10, unit: "minute" },
+  { label: "1時", duration: 60, unit: "minute" },
+  { label: "常駐", duration: -1, unit: "round" },
+];
 
 export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) {
   const params = new URLSearchParams(window.location.search);
@@ -51,8 +61,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
   const [tokenItem, setTokenItem] = useState<Item | null>(null);
   const [customStatuses, setCustomStatuses] = useState<CustomStatusDef[]>([]);
   const [concDmgInput, setConcDmgInput] = useState("");
-  const [readyDraft, setReadyDraft] = useState("");
-  const [editingReady, setEditingReady] = useState(false);
+  const [presetIdx, setPresetIdx] = useState(0);
 
   useEffect(() => {
     OBR.player.getRole().then(setRole);
@@ -94,6 +103,22 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
     };
   }, [tokenId]);
 
+  const allStatusDefs = useMemo(
+    () => [
+      ...DEFAULT_STATUSES,
+      ...customStatuses.map((c) => ({
+        name: c.name,
+        conditionId: undefined,
+        tone: (c.tone || "control") as StatusTone,
+        iconKey: c.iconKey,
+        iconUrl: c.iconUrl,
+        category: c.category || "自訂",
+        description: c.description || "",
+      })),
+    ],
+    [customStatuses]
+  );
+
   const closeSelf = () => {
     playClickSound();
     OBR.modal.close(UNIT_INSPECT_MODAL_ID).catch(() => {});
@@ -108,30 +133,83 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
     );
   }
 
-  const initMeta = (tokenItem.metadata[getPluginId("metadata")] as Record<string, any>) || {};
+  const initKey = getPluginId("metadata");
+  const initMeta = (tokenItem.metadata[initKey] as Record<string, any>) || {};
   const tokenName = (tokenItem as any).text?.plainText || tokenItem.name || "未命名";
   const tokenUrl = tokenItem.image.url;
   const statuses: TokenStatus[] = Array.isArray(initMeta.statuses)
     ? initMeta.statuses.filter((s: TokenStatus) => s.duration !== 0)
     : [];
-  const economy: TurnEconomyState = initMeta.turnEconomy || DEFAULT_TURN_ECONOMY;
   const sheet: CharacterSheetSnapshot = extractCharacterSnapshot(tokenItem);
 
   const canSeeExact = role === "GM" || (sheet.hasSheet && sheet.sheetPermission === "edit");
-  const canOperateEconomy = role === "GM" || (sheet.hasSheet && sheet.sheetPermission === "edit");
+  const canOperateSheet = role === "GM" || (sheet.hasSheet && sheet.sheetPermission === "edit");
   const isDowned = canSeeExact && sheet.hasSheet && sheet.maxHp > 0 && sheet.hp <= 0;
   const fuzzy = getFuzzyHealthStatus(sheet.hp, sheet.maxHp);
   const parsedDmg = Math.max(0, parseInt(concDmgInput, 10) || 0);
   const concDc = Math.max(10, Math.floor(parsedDmg / 2));
 
-  const updateEconomy = async (nextEconomy: TurnEconomyState) => {
-    playClickSound();
+  // Write sanitized statuses without forcing non-initiative tokens into combat tracker
+  const writeStatuses = async (nextStatuses: TokenStatus[]) => {
+    const cleanedList = nextStatuses.map(cleanTokenStatus);
     await OBR.scene.items.updateItems([tokenItem.id], (items) => {
       if (items.length === 0) return;
-      const meta = (items[0].metadata[getPluginId("metadata")] as Record<string, any>) || {};
-      meta.turnEconomy = nextEconomy;
-      items[0].metadata[getPluginId("metadata")] = meta;
+      const existing = (items[0].metadata[initKey] as Record<string, any>) || {};
+      if (cleanedList.length === 0 && existing.count === undefined) {
+        delete items[0].metadata[initKey];
+      } else {
+        items[0].metadata[initKey] = {
+          ...existing,
+          statuses: cleanedList,
+        };
+      }
     });
+  };
+
+  const handleQuickToggleStatus = async (def: {
+    name: string;
+    iconKey?: string;
+    iconUrl?: string;
+    tone?: StatusTone;
+    description?: string;
+  }) => {
+    if (role !== "GM") return;
+    playClickSound();
+    const exists = statuses.some((s) => s.name === def.name);
+    if (exists) {
+      await writeStatuses(statuses.filter((s) => s.name !== def.name));
+      return;
+    }
+    const preset = QUICK_DURATIONS[presetIdx] || QUICK_DURATIONS[0];
+    const entry: TokenStatus = {
+      name: def.name,
+      duration: preset.duration,
+      unit: preset.unit,
+      iconKey: def.iconKey,
+      iconUrl: def.iconUrl,
+      tone: def.tone || "control",
+      description: def.description,
+      isConcentration: def.name === "專注",
+    };
+    await writeStatuses([...statuses, entry]);
+  };
+
+  const handleMutateStatus = async (
+    name: string,
+    updater: (s: TokenStatus) => TokenStatus | null
+  ) => {
+    if (role !== "GM") return;
+    playClickSound();
+    const next: TokenStatus[] = [];
+    for (const st of statuses) {
+      if (st.name !== name) {
+        next.push(st);
+        continue;
+      }
+      const updated = updater(st);
+      if (updated) next.push(updated);
+    }
+    await writeStatuses(next);
   };
 
   return (
@@ -151,20 +229,25 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
         direction="row"
         alignItems="center"
         justifyContent="space-between"
-        sx={{ px: 2.5, py: 2, bgcolor: "#25293e", borderBottom: "1px solid rgba(255,255,255,0.08)", flexShrink: 0 }}
+        sx={{ px: 2.5, py: 1.75, bgcolor: "#25293e", borderBottom: "1px solid rgba(255,255,255,0.08)", flexShrink: 0 }}
       >
         <Stack direction="row" alignItems="center" spacing={1.5} sx={{ minWidth: 0 }}>
           <Avatar
+            className={sheet.heroicInspiration ? "inspiration-halo" : undefined}
             src={tokenUrl}
             sx={{
-              width: 44,
-              height: 44,
-              border: initMeta.active ? "2px solid #bb99ff" : "2px solid rgba(255,255,255,0.18)",
+              width: 42,
+              height: 42,
+              border: sheet.heroicInspiration
+                ? "2px solid #fbbf24"
+                : initMeta.active
+                ? "2px solid #bb99ff"
+                : "2px solid rgba(255,255,255,0.18)",
             }}
           />
           <Box sx={{ minWidth: 0 }}>
             <Stack direction="row" alignItems="center" spacing={0.75}>
-              <Typography sx={{ fontSize: 17, fontWeight: 900 }} noWrap>
+              <Typography sx={{ fontSize: 16, fontWeight: 900 }} noWrap>
                 {tokenName}
               </Typography>
               {sheet.heroicInspiration && (
@@ -175,15 +258,19 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
                 />
               )}
             </Stack>
-            <Stack direction="row" spacing={0.75} mt={0.25} flexWrap="wrap" useFlexGap>
-              {initMeta.count !== undefined && (
+            <Stack direction="row" spacing={0.75} mt={0.2} flexWrap="wrap" useFlexGap>
+              {initMeta.count !== undefined ? (
                 <Typography sx={{ fontSize: 11, fontFamily: "monospace", color: "#bb99ff", fontWeight: "bold" }}>
                   先攻 {initMeta.count}
+                </Typography>
+              ) : (
+                <Typography sx={{ fontSize: 11, color: "rgba(255,255,255,0.45)", fontWeight: "bold" }}>
+                  非先攻單位
                 </Typography>
               )}
               {sheet.activeFormName && (
                 <Typography sx={{ fontSize: 11, color: "#e9d5ff", fontWeight: "bold" }}>
-                  ・型態：{sheet.activeFormName}
+                  ・{sheet.activeFormName}
                 </Typography>
               )}
               {sheet.exhaustion > 0 && (
@@ -196,18 +283,18 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
         </Stack>
 
         <Stack direction="row" spacing={0.5} sx={{ flexShrink: 0 }}>
-          <Tooltip title="移動鏡頭至此單位">
+          <FloatingHoverCard content="鏡頭定位至此單位" cardWidth={130}>
             <IconButton
               size="small"
               onClick={() => {
                 playClickSound();
                 panToItem(tokenItem.id);
               }}
-              sx={{ color: "#7dd3fc" }}
+              sx={{ color: "#7dd3fc", "&:hover": { bgcolor: "rgba(56,189,248,0.16)" } }}
             >
               <CenterFocusStrongRoundedIcon fontSize="small" />
             </IconButton>
-          </Tooltip>
+          </FloatingHoverCard>
           <IconButton
             size="small"
             onClick={closeSelf}
@@ -218,26 +305,26 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
         </Stack>
       </Stack>
 
-      {/* Body */}
-      <Box sx={{ flex: 1, overflowY: "auto", p: 2.25 }}>
-        <Stack spacing={2}>
-          {/* Vitals block respecting sheet permission */}
+      {/* Scrollable Body */}
+      <Box sx={{ flex: 1, overflowY: "auto", p: 2 }}>
+        <Stack spacing={1.75}>
+          {/* Vitals */}
           {sheet.hasSheet && sheet.maxHp > 0 && (
             <Box
               sx={{
-                p: 1.75,
+                p: 1.5,
                 borderRadius: 3,
                 bgcolor: "rgba(255,255,255,0.04)",
                 border: "1px solid rgba(255,255,255,0.08)",
               }}
             >
               {canSeeExact ? (
-                <Stack spacing={1}>
+                <Stack spacing={0.9}>
                   <Stack direction="row" alignItems="center" justifyContent="space-between">
                     <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "rgba(255,255,255,0.65)" }}>
-                      生命值與防禦
+                      生命與防禦
                     </Typography>
-                    <Stack direction="row" spacing={1} alignItems="center">
+                    <Stack direction="row" spacing={0.75} alignItems="center">
                       {sheet.tempHp > 0 && (
                         <Chip
                           size="small"
@@ -272,7 +359,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
               ) : (
                 <Stack direction="row" alignItems="center" justifyContent="space-between">
                   <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "rgba(255,255,255,0.65)" }}>
-                    目前傷勢觀察
+                    傷勢觀察
                   </Typography>
                   <Chip
                     size="small"
@@ -284,32 +371,30 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
             </Box>
           )}
 
-          {/* Concentration spell & quick damage DC save */}
+          {/* Concentration spell & cascade check */}
           {sheet.concentratingSpell && (
             <Box
               sx={{
-                p: 1.75,
+                p: 1.5,
                 borderRadius: 3,
                 bgcolor: "rgba(16,185,129,0.1)",
                 border: "1px solid rgba(52,211,153,0.4)",
               }}
             >
-              <Stack direction="row" alignItems="center" justifyContent="space-between" mb={canOperateEconomy ? 1.25 : 0}>
-                <Stack direction="row" alignItems="center" spacing={1}>
-                  <AutoAwesomeRoundedIcon sx={{ fontSize: 18, color: "#34d399" }} />
-                  <Box>
-                    <Typography sx={{ fontSize: 11, color: "#6ee7b7", fontWeight: "bold" }}>
-                      維持專注法術
-                    </Typography>
-                    <Typography sx={{ fontSize: 14, fontWeight: 900, color: "white" }}>
-                      {sheet.concentratingSpell.name}
-                      {sheet.concentratingSpell.castLevel ? `・${sheet.concentratingSpell.castLevel} 環` : ""}
-                    </Typography>
-                  </Box>
-                </Stack>
+              <Stack direction="row" alignItems="center" spacing={1} mb={canOperateSheet ? 1 : 0}>
+                <AutoAwesomeRoundedIcon sx={{ fontSize: 18, color: "#34d399" }} />
+                <Box>
+                  <Typography sx={{ fontSize: 11, color: "#6ee7b7", fontWeight: "bold" }}>
+                    維持專注法術
+                  </Typography>
+                  <Typography sx={{ fontSize: 14, fontWeight: 900, color: "white" }}>
+                    {sheet.concentratingSpell.name}
+                    {sheet.concentratingSpell.castLevel ? `・${sheet.concentratingSpell.castLevel} 環` : ""}
+                  </Typography>
+                </Box>
               </Stack>
 
-              {canOperateEconomy && (
+              {canOperateSheet && (
                 <Stack direction="row" spacing={0.75} alignItems="center">
                   <input
                     type="number"
@@ -321,109 +406,54 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
                   />
                   <Button
                     size="small"
-                    onClick={() => {
-                      playClickSound();
+                    onClick={async () => {
+                      playRollSound();
                       const res = rollD20WithBonus(sheet.conSaveBonus);
                       const ok = res.total >= concDc;
-                      OBR.notification
-                        .show(
-                          `${tokenName} 專注檢定 DC ${concDc}：擲出 ${res.total}（${ok ? "維持專注" : "專注中斷"}）`,
-                          ok ? "SUCCESS" : "WARNING"
-                        )
-                        .catch(() => {});
+                      if (!ok) {
+                        const clearedCount = await clearCharacterConcentration(tokenItem.id);
+                        const suffix = clearedCount > 0 ? `，並同步解除 ${clearedCount} 項關聯狀態` : "";
+                        OBR.notification
+                          .show(`${tokenName} 專注檢定 DC ${concDc} 擲出 ${res.total} 失敗，專注中斷${suffix}`, "WARNING")
+                          .catch(() => {});
+                      } else {
+                        OBR.notification
+                          .show(`${tokenName} 專注檢定 DC ${concDc} 擲出 ${res.total} 成功，維持專注`, "SUCCESS")
+                          .catch(() => {});
+                      }
                     }}
-                    sx={{ borderRadius: 99, fontSize: 11, fontWeight: "bold", px: 1.75, bgcolor: "#10b981", color: "#0f172a" }}
+                    sx={{
+                      borderRadius: 99,
+                      fontSize: 11,
+                      fontWeight: "bold",
+                      px: 1.75,
+                      bgcolor: "#10b981",
+                      color: "#0f172a",
+                      "&:hover": { bgcolor: "#34d399" },
+                    }}
                   >
-                    DC {concDc} 體質豁免
+                    DC {concDc} 體豁
                   </Button>
                   <Button
                     size="small"
-                    onClick={() => {
+                    onClick={async () => {
                       playClickSound();
-                      clearCharacterConcentration(tokenItem.id);
+                      const clearedCount = await clearCharacterConcentration(tokenItem.id);
+                      if (clearedCount > 0) {
+                        OBR.notification.show(`已中斷專注並同步移除 ${clearedCount} 項關聯狀態`, "INFO").catch(() => {});
+                      }
                     }}
-                    sx={{ borderRadius: 99, fontSize: 11, fontWeight: "bold", px: 1.25, bgcolor: "rgba(244,63,94,0.2)", color: "#fda4af" }}
+                    sx={{
+                      borderRadius: 99,
+                      fontSize: 11,
+                      fontWeight: "bold",
+                      px: 1.25,
+                      bgcolor: "rgba(244,63,94,0.22)",
+                      color: "#fda4af",
+                      "&:hover": { bgcolor: "rgba(244,63,94,0.38)" },
+                    }}
                   >
                     中斷
-                  </Button>
-                </Stack>
-              )}
-            </Box>
-          )}
-
-          {/* Action economy for owner or GM */}
-          {canOperateEconomy && initMeta.count !== undefined && (
-            <Box
-              sx={{
-                p: 1.5,
-                borderRadius: 3,
-                bgcolor: "rgba(255,255,255,0.04)",
-                border: "1px solid rgba(255,255,255,0.08)",
-              }}
-            >
-              <Typography sx={{ fontSize: 11, fontWeight: "bold", color: "rgba(255,255,255,0.55)", mb: 1 }}>
-                本回合行動經濟
-              </Typography>
-              <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
-                {[
-                  { key: "action", label: "主要動作", color: "#34d399" },
-                  { key: "bonus", label: "附贈動作", color: "#fb923c" },
-                  { key: "reaction", label: "反應動作", color: "#c084fc" },
-                  { key: "movement", label: "移動力", color: "#38bdf8" },
-                ].map((slot) => {
-                  const avail = (economy as any)[slot.key] !== false;
-                  return (
-                    <Chip
-                      key={slot.key}
-                      size="small"
-                      label={slot.label}
-                      onClick={() => updateEconomy({ ...economy, [slot.key]: !avail })}
-                      sx={{
-                        fontSize: 11,
-                        fontWeight: "bold",
-                        bgcolor: avail ? `${slot.color}25` : "rgba(255,255,255,0.04)",
-                        color: avail ? slot.color : "rgba(255,255,255,0.3)",
-                        textDecoration: avail ? "none" : "line-through",
-                        border: avail ? `1px solid ${slot.color}55` : "1px solid transparent",
-                      }}
-                    />
-                  );
-                })}
-                <Chip
-                  size="small"
-                  label={economy.readyNote ? `預備：${economy.readyNote}` : "+ 預備動作"}
-                  onClick={() => {
-                    playClickSound();
-                    setReadyDraft(economy.readyNote || "");
-                    setEditingReady((p) => !p);
-                  }}
-                  sx={{
-                    fontSize: 11,
-                    fontWeight: "bold",
-                    bgcolor: economy.readyNote ? "rgba(251,191,36,0.22)" : "rgba(255,255,255,0.07)",
-                    color: economy.readyNote ? "#fcd34d" : "rgba(255,255,255,0.7)",
-                  }}
-                />
-              </Stack>
-
-              {editingReady && (
-                <Stack direction="row" spacing={0.75} mt={1}>
-                  <input
-                    type="text"
-                    value={readyDraft}
-                    onChange={(e) => setReadyDraft(e.target.value)}
-                    placeholder="輸入預備觸發條件..."
-                    className="flex-1 rounded-full bg-black/35 border border-amber-400/40 px-3 py-1 text-xs text-white outline-none"
-                  />
-                  <Button
-                    size="small"
-                    onClick={() => {
-                      updateEconomy({ ...economy, readyNote: readyDraft.trim() });
-                      setEditingReady(false);
-                    }}
-                    sx={{ borderRadius: 99, bgcolor: "#fbbf24", color: "#0f172a", fontWeight: "bold", fontSize: 11, px: 1.5 }}
-                  >
-                    儲存
                   </Button>
                 </Stack>
               )}
@@ -450,7 +480,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
                 size="small"
                 startIcon={<CasinoRoundedIcon sx={{ fontSize: 15 }} />}
                 onClick={() => {
-                  playClickSound();
+                  playRollSound();
                   const res = rollD20WithBonus(-(sheet.exhaustion * 2));
                   const next = { ...sheet.deathSaves };
                   if (res.raw === 20) {
@@ -469,26 +499,34 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
                     OBR.notification.show(`${tokenName} 死亡豁免 ${res.total}：失敗`, "WARNING").catch(() => {});
                   }
                 }}
-                sx={{ borderRadius: 99, bgcolor: "#bb99ff", color: "#0f172a", fontWeight: "bold", fontSize: 11, px: 1.75 }}
+                sx={{
+                  borderRadius: 99,
+                  bgcolor: "#bb99ff",
+                  color: "#0f172a",
+                  fontWeight: "bold",
+                  fontSize: 11,
+                  px: 1.75,
+                  "&:hover": { bgcolor: "#c9adff" },
+                }}
               >
                 擲死亡豁免
               </Button>
             </Stack>
           )}
 
-          {/* Active statuses list with hover tooltips and detailed rules */}
+          {/* Active statuses with inline GM tweaks */}
           <Box>
-            <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "rgba(255,255,255,0.6)", mb: 1 }}>
-              目前狀態效果（{statuses.length}）
+            <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "rgba(255,255,255,0.6)", mb: 0.9 }}>
+              目前狀態（{statuses.length}）
             </Typography>
             {statuses.length === 0 ? (
-              <Box sx={{ py: 3, textAlign: "center", borderRadius: 3, border: "1px dashed rgba(255,255,255,0.12)" }}>
+              <Box sx={{ py: 2.5, textAlign: "center", borderRadius: 3, border: "1px dashed rgba(255,255,255,0.12)" }}>
                 <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,0.4)" }}>
-                  目前沒有附加任何狀態
+                  目前沒有附加狀態
                 </Typography>
               </Box>
             ) : (
-              <Stack spacing={1}>
+              <Stack spacing={0.9}>
                 {statuses.map((st) => {
                   const def = findStatusDef(st.name, customStatuses);
                   const tone = (st.tone || def?.tone || "control") as StatusTone;
@@ -496,44 +534,191 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
                   const desc = st.description || def?.description || "無詳細規則說明。";
 
                   return (
-                    <Tooltip key={st.name} title={desc} placement="top" arrow>
-                      <Box
-                        sx={{
-                          p: 1.5,
-                          borderRadius: 3,
-                          bgcolor: style.bg,
-                          border: `1px solid ${style.border}`,
-                        }}
-                      >
-                        <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.5}>
-                          <Stack direction="row" alignItems="center" spacing={1}>
-                            <StatusIcon
-                              iconKey={st.iconKey || def?.iconKey}
-                              iconUrl={st.iconUrl || def?.iconUrl}
-                              tone={tone}
-                              size={16}
-                              showFrame={true}
+                    <Box
+                      key={st.name}
+                      sx={{
+                        p: 1.35,
+                        borderRadius: 3,
+                        bgcolor: style.bg,
+                        border: `1px solid ${style.border}`,
+                      }}
+                    >
+                      <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.5} gap={1}>
+                        <Stack direction="row" alignItems="center" spacing={0.9} sx={{ minWidth: 0 }}>
+                          <StatusIcon
+                            iconKey={st.iconKey || def?.iconKey}
+                            iconUrl={st.iconUrl || def?.iconUrl}
+                            tone={tone}
+                            size={15}
+                            showFrame={true}
+                          />
+                          <Typography sx={{ fontSize: 13, fontWeight: 900, color: style.color }} noWrap>
+                            {st.name}
+                          </Typography>
+                          {st.linkedCasterName && (
+                            <Chip
+                              size="small"
+                              icon={<LinkRoundedIcon sx={{ fontSize: 12, color: "#6ee7b7 !important" }} />}
+                              label={st.linkedCasterName}
+                              sx={{ height: 20, bgcolor: "rgba(16,185,129,0.2)", color: "#6ee7b7", fontSize: 10, fontWeight: "bold" }}
                             />
-                            <Typography sx={{ fontSize: 14, fontWeight: 900, color: style.color }}>
-                              {st.name}
-                            </Typography>
+                          )}
+                        </Stack>
+
+                        {role === "GM" ? (
+                          <Stack direction="row" alignItems="center" spacing={0.35} sx={{ flexShrink: 0 }}>
+                            <Button
+                              size="small"
+                              onClick={() =>
+                                handleMutateStatus(st.name, (s) => {
+                                  if (s.duration < 0) return { ...s, duration: 1, unit: "round" };
+                                  if ((s.unit || "round") === "round") return { ...s, duration: 10, unit: "minute" };
+                                  return { ...s, duration: -1, unit: "round" };
+                                })
+                              }
+                              sx={{
+                                minWidth: 0,
+                                px: 0.9,
+                                py: 0.15,
+                                borderRadius: 99,
+                                fontSize: 10,
+                                fontFamily: "monospace",
+                                fontWeight: "bold",
+                                bgcolor: "rgba(0,0,0,0.34)",
+                                color: "white",
+                                "&:hover": { bgcolor: "rgba(0,0,0,0.55)" },
+                              }}
+                            >
+                              {formatStatusDuration(st.duration, st.unit)}
+                            </Button>
+                            {st.duration > 0 && (
+                              <>
+                                <Button
+                                  size="small"
+                                  onClick={() =>
+                                    handleMutateStatus(st.name, (s) => ({
+                                      ...s,
+                                      duration: Math.max(1, s.duration - (s.unit === "minute" ? 10 : 1)),
+                                    }))
+                                  }
+                                  sx={{ minWidth: 22, p: 0, color: "white", "&:hover": { bgcolor: "rgba(255,255,255,0.12)" } }}
+                                >
+                                  -
+                                </Button>
+                                <Button
+                                  size="small"
+                                  onClick={() =>
+                                    handleMutateStatus(st.name, (s) => ({
+                                      ...s,
+                                      duration: s.duration + (s.unit === "minute" ? 10 : 1),
+                                    }))
+                                  }
+                                  sx={{ minWidth: 22, p: 0, color: "white", "&:hover": { bgcolor: "rgba(255,255,255,0.12)" } }}
+                                >
+                                  +
+                                </Button>
+                              </>
+                            )}
+                            <IconButton
+                              size="small"
+                              onClick={() => handleMutateStatus(st.name, () => null)}
+                              sx={{ p: 0.25, color: "rgba(255,255,255,0.65)", "&:hover": { color: "#f87171" } }}
+                            >
+                              <CloseIcon sx={{ fontSize: 14 }} />
+                            </IconButton>
                           </Stack>
+                        ) : (
                           <Chip
                             size="small"
                             label={formatStatusDuration(st.duration, st.unit)}
-                            sx={{ height: 22, fontSize: 11, fontFamily: "monospace", fontWeight: "bold", bgcolor: "rgba(0,0,0,0.3)", color: "white" }}
+                            sx={{ height: 22, fontSize: 11, fontFamily: "monospace", fontWeight: "bold", bgcolor: "rgba(0,0,0,0.32)", color: "white" }}
                           />
-                        </Stack>
-                        <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,0.8)", lineHeight: 1.5 }}>
-                          {desc}
-                        </Typography>
-                      </Box>
-                    </Tooltip>
+                        )}
+                      </Stack>
+                      <Typography sx={{ fontSize: 11.5, color: "rgba(255,255,255,0.82)", lineHeight: 1.5 }}>
+                        {desc}
+                      </Typography>
+                    </Box>
                   );
                 })}
               </Stack>
             )}
           </Box>
+
+          {/* Scheme A: DM inline one-click quick status toggle grid */}
+          {role === "GM" && (
+            <Box
+              sx={{
+                p: 1.5,
+                borderRadius: 3,
+                bgcolor: "rgba(0,0,0,0.22)",
+                border: "1px solid rgba(255,255,255,0.08)",
+              }}
+            >
+              <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1} flexWrap="wrap" useFlexGap spacing={0.5}>
+                <Typography sx={{ fontSize: 11, fontWeight: 900, color: "#94a3b8" }}>
+                  快速套用與移除
+                </Typography>
+                <Stack direction="row" spacing={0.4}>
+                  {QUICK_DURATIONS.map((d, idx) => (
+                    <Chip
+                      key={d.label}
+                      size="small"
+                      label={d.label}
+                      onClick={() => {
+                        playClickSound();
+                        setPresetIdx(idx);
+                      }}
+                      sx={{
+                        height: 22,
+                        fontSize: 10,
+                        fontWeight: "bold",
+                        bgcolor: presetIdx === idx ? "#bb99ff" : "rgba(255,255,255,0.08)",
+                        color: presetIdx === idx ? "#0f172a" : "rgba(255,255,255,0.75)",
+                        "&:hover": { bgcolor: presetIdx === idx ? "#c9adff" : "rgba(255,255,255,0.16)" },
+                      }}
+                    />
+                  ))}
+                </Stack>
+              </Stack>
+
+              <Box sx={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 0.7 }}>
+                {allStatusDefs.map((def) => {
+                  const isActive = statuses.some((s) => s.name === def.name);
+                  const style = STATUS_TONE_STYLES[def.tone];
+                  return (
+                    <Box
+                      key={def.name}
+                      onClick={() => handleQuickToggleStatus(def)}
+                      sx={{
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 0.35,
+                        py: 0.75,
+                        px: 0.35,
+                        borderRadius: 2,
+                        cursor: "pointer",
+                        bgcolor: isActive ? style.bg : "rgba(255,255,255,0.04)",
+                        border: isActive ? `1.5px solid ${style.border}` : "1px solid rgba(255,255,255,0.06)",
+                        transition: "all 0.14s",
+                        "&:hover": {
+                          bgcolor: isActive ? style.bg : "rgba(255,255,255,0.1)",
+                          borderColor: style.border,
+                        },
+                      }}
+                    >
+                      <StatusIcon iconKey={def.iconKey} iconUrl={def.iconUrl} tone={def.tone} size={15} showFrame={true} />
+                      <Typography sx={{ fontSize: 10, fontWeight: "bold", color: isActive ? style.color : "#cbd5e1" }} noWrap>
+                        {def.name}
+                      </Typography>
+                    </Box>
+                  );
+                })}
+              </Box>
+            </Box>
+          )}
         </Stack>
       </Box>
 
@@ -542,7 +727,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
         <Stack
           direction="row"
           justifyContent="flex-end"
-          sx={{ px: 2.5, py: 1.5, bgcolor: "#25293e", borderTop: "1px solid rgba(255,255,255,0.08)", flexShrink: 0 }}
+          sx={{ px: 2.5, py: 1.25, bgcolor: "#25293e", borderTop: "1px solid rgba(255,255,255,0.08)", flexShrink: 0 }}
         >
           <Button
             size="small"
@@ -551,9 +736,18 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
               await OBR.modal.close(UNIT_INSPECT_MODAL_ID).catch(() => {});
               await openStatusWorkshopModal(tokenItem.id);
             }}
-            sx={{ borderRadius: 99, px: 2.5, bgcolor: "#bb99ff", color: "#0f172a", fontWeight: 900, fontSize: 12 }}
+            sx={{
+              borderRadius: 99,
+              px: 2.25,
+              py: 0.6,
+              bgcolor: "#bb99ff",
+              color: "#0f172a",
+              fontWeight: 900,
+              fontSize: 12,
+              "&:hover": { bgcolor: "#c9adff", color: "#0f172a" },
+            }}
           >
-            於狀態工坊編輯
+            進階批次與專注工坊
           </Button>
         </Stack>
       )}

@@ -21,6 +21,8 @@ import {
 import { openCenteredSubModal } from "../helpers/roomCollabStore";
 import { UNIT_INSPECT_MODAL_ID } from "../modals/UnitInspectModal";
 import { playClickSound } from "../helpers/sound";
+import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
+import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
 
 type InitiativeListItemProps = {
   item: InitiativeItem;
@@ -84,7 +86,26 @@ export function InitiativeListItem({
     sheetInfo?.hasSheet && sheetInfo.maxHp > 0
       ? getFuzzyHealthStatus(sheetInfo.hp, sheetInfo.maxHp)
       : null;
+  // Determine subtle left faction accent color from character sheet permissions and category
+  const factionColor =
+    sheetInfo?.hasSheet && sheetInfo.sheetPermission === "edit"
+      ? "#38bdf8"
+      : sheetInfo?.hasSheet && sheetInfo.sheetCategory === "npc"
+      ? "#34d399"
+      : "#fb7185";
 
+  const handleToggleVisibility = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (role !== "GM") return;
+    playClickSound();
+    const nextVisible = !item.visible;
+    await OBR.scene.items.updateItems([item.id], (items) => {
+      if (items.length > 0) items[0].visible = nextVisible;
+    });
+    if (nextVisible) {
+      OBR.notification.show(`${item.name} 已現身於戰場`, "INFO").catch(() => {});
+    }
+  };
   const openUnitInspect = (e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     playClickSound();
@@ -143,9 +164,11 @@ export function InitiativeListItem({
           : isBoundCharacter
           ? "1px solid rgba(56,189,248,0.35)"
           : "1px solid rgba(255,255,255,0.06)",
+        borderLeft: `3px solid ${item.active ? "#bb99ff" : factionColor}`,
         boxShadow: item.active ? "0 0 14px rgba(187,153,255,0.2)" : "none",
         opacity: !item.visible && showHidden ? 0.52 : 1,
         transition: "all 0.18s",
+        
       }}
     >
       {/* Avatar with subtle golden halo when carrying Heroic Inspiration */}
@@ -240,7 +263,33 @@ export function InitiativeListItem({
           )}
         </Stack>
       </Box>
-
+{/* DM quick reveal/hide toggle for ambushers */}
+      {role === "GM" && !isDailyRow && (
+        <FloatingHoverCard
+          cardWidth={135}
+          content={item.visible ? "點擊將此單位隱藏" : "伏兵隱藏中，點擊立即現身"}
+        >
+          <IconButton
+            size="small"
+            onClick={handleToggleVisibility}
+            sx={{
+              p: 0.35,
+              color: item.visible ? "rgba(255,255,255,0.28)" : "#fbbf24",
+              bgcolor: item.visible ? "transparent" : "rgba(251,191,36,0.16)",
+              "&:hover": {
+                color: item.visible ? "white" : "#fde68a",
+                bgcolor: item.visible ? "rgba(255,255,255,0.1)" : "rgba(251,191,36,0.28)",
+              },
+            }}
+          >
+            {item.visible ? (
+              <VisibilityRoundedIcon sx={{ fontSize: 15 }} />
+            ) : (
+              <VisibilityOffRoundedIcon sx={{ fontSize: 15 }} />
+            )}
+          </IconButton>
+        </FloatingHoverCard>
+      )}
       {/* Portal hover status guide orbs */}
       {guideOrbs.length > 0 ? (
         <FloatingHoverCard

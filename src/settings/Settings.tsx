@@ -11,6 +11,8 @@ import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
 import MyLocationRoundedIcon from "@mui/icons-material/MyLocationRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
+import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
+import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
 import OBR, { Item, isImage } from "@owlbear-rodeo/sdk";
 import { getPluginId } from "../helpers/getPluginId";
 import "../tailwind.css";
@@ -22,8 +24,13 @@ import {
   CustomStatusDef,
   findStatusDef,
 } from "../helpers/statusConfig";
-import { StatusDurationUnit, StatusTone, TokenStatus, formatStatusDuration } from "../components/InitiativeItem";
-import { StatusIcon } from "../components/StatusIcon";
+import {
+  StatusDurationUnit,
+  StatusTone,
+  TokenStatus,
+  formatStatusDuration,
+  cleanTokenStatus,
+} from "../components/InitiativeItem";import { StatusIcon } from "../components/StatusIcon";
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
 import {
   extractCharacterSnapshot,
@@ -33,6 +40,7 @@ import {
 import { panToItem } from "../helpers/findItem";
 import { playClickSound } from "../helpers/sound";
 import { STATUS_WORKSHOP_MODAL_ID } from "./SettingsButton";
+
 
 const CUSTOM_STATUSES_ID = "customStatuses";
 
@@ -44,17 +52,49 @@ const PRESET_DURATIONS: Array<{ label: string; duration: number; unit: StatusDur
   { label: "常駐", duration: -1, unit: "round" },
 ];
 
+// Compress uploaded custom status icon to tiny 72px WebP to respect room metadata size cap
+function compressStatusIcon(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        const size = 72;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          reject(new Error("Canvas unavailable"));
+          return;
+        }
+        const scale = Math.max(size / img.width, size / img.height);
+        const w = img.width * scale;
+        const h = img.height * scale;
+        ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+        resolve(canvas.toDataURL("image/webp", 0.72));
+      };
+      img.onerror = reject;
+      img.src = ev.target?.result as string;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
 export default function Settings(): JSX.Element {
-  const [initiativeTokens, setInitiativeTokens] = useState<Item[]>([]);
+  const [sceneTokens, setSceneTokens] = useState<Item[]>([]);
   const [initiativeOrder, setInitiativeOrder] = useState<Record<string, string>>({});
+  const [tokenFilter, setTokenFilter] = useState<"initiative" | "party" | "all">("initiative");
   const [selectedTokenIds, setSelectedTokenIds] = useState<string[]>([]);
+  const [linkedCasterId, setLinkedCasterId] = useState<string>("");
   const [customStatuses, setCustomStatuses] = useState<CustomStatusDef[]>([]);
   const [presetIdx, setPresetIdx] = useState<number>(0);
   const [categoryFilter, setCategoryFilter] = useState<string>("全部");
   const [showCustomManager, setShowCustomManager] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // Custom status editor drafts
+  // Custom status drafts
   const [editingCustomName, setEditingCustomName] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [draftCategory, setDraftCategory] = useState("自訂");
@@ -69,15 +109,18 @@ export default function Settings(): JSX.Element {
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
-    window.setTimeout(() => setToastMsg((prev) => (prev === msg ? null : prev)), 1800);
+    window.setTimeout(() => setToastMsg((prev) => (prev === msg ? null : prev)), 2000);
   };
 
   useEffect(() => {
     const fetchTokens = (items: Item[]) => {
-      const tokens = items.filter(
-        (i) => isImage(i) && i.metadata[getPluginId("metadata")] !== undefined
-      );
-      setInitiativeTokens(tokens);
+      const tokens = items.filter((i) => {
+        if (!isImage(i) || (i.layer !== "CHARACTER" && i.layer !== "MOUNT")) return false;
+        const meta = (i.metadata || {}) as Record<string, any>;
+        if (Object.keys(meta).some((k) => k.startsWith("eu.armindo.embers"))) return false;
+        return true;
+      });
+      setSceneTokens(tokens);
     };
 
     OBR.scene.items.getItems().then(fetchTokens);
@@ -112,29 +155,56 @@ export default function Settings(): JSX.Element {
     };
   }, []);
 
-  const sortedTokens = useMemo(() => {
+  const sheetMap = useMemo(() => {
+    const map: Record<string, CharacterSheetSnapshot> = {};
+    for (const t of sceneTokens) {
+      map[t.id] = extractCharacterSnapshot(t);
+    }
+    return map;
+  }, [sceneTokens]);
+
+  const initKey = getPluginId("metadata");
+
+  const initiativeTokens = useMemo(() => {
+    const inInit = sceneTokens.filter((t) => {
+      const m = t.metadata[initKey] as any;
+      return m && typeof m.count === "string";
+    });
     const values = Object.values(initiativeOrder);
     const ordered: Item[] = [];
     for (const id of values) {
-      const found = initiativeTokens.find((t) => t.id === id);
+      const found = inInit.find((t) => t.id === id);
       if (found) ordered.push(found);
     }
-    for (const t of initiativeTokens) {
+    for (const t of inInit) {
       if (!ordered.some((o) => o.id === t.id)) ordered.push(t);
     }
     return ordered;
-  }, [initiativeTokens, initiativeOrder]);
+  }, [sceneTokens, initiativeOrder, initKey]);
 
-  // Number duplicate monster names automatically for instant battlefield identification
+  const partyTokens = useMemo(() => {
+    const editable = sceneTokens.filter(
+      (t) => sheetMap[t.id]?.hasSheet && sheetMap[t.id].sheetPermission === "edit"
+    );
+    const explicit = editable.filter((t) => sheetMap[t.id]?.sheetCategory === "player");
+    return explicit.length > 0 ? explicit : editable;
+  }, [sceneTokens, sheetMap]);
+
+  const visibleTokens = useMemo(() => {
+    if (tokenFilter === "initiative") return initiativeTokens;
+    if (tokenFilter === "party") return partyTokens;
+    return sceneTokens;
+  }, [tokenFilter, initiativeTokens, partyTokens, sceneTokens]);
+
   const displayNameMap = useMemo(() => {
     const totalCounts: Record<string, number> = {};
-    for (const t of sortedTokens) {
+    for (const t of sceneTokens) {
       const raw = (t as any).text?.plainText || t.name || "未命名";
       totalCounts[raw] = (totalCounts[raw] || 0) + 1;
     }
     const seenCounts: Record<string, number> = {};
     const result: Record<string, string> = {};
-    for (const t of sortedTokens) {
+    for (const t of sceneTokens) {
       const raw = (t as any).text?.plainText || t.name || "未命名";
       if (totalCounts[raw] > 1) {
         seenCounts[raw] = (seenCounts[raw] || 0) + 1;
@@ -144,62 +214,73 @@ export default function Settings(): JSX.Element {
       }
     }
     return result;
-  }, [sortedTokens]);
-
-  const sheetMap = useMemo(() => {
-    const map: Record<string, CharacterSheetSnapshot> = {};
-    for (const t of sortedTokens) {
-      map[t.id] = extractCharacterSnapshot(t);
-    }
-    return map;
-  }, [sortedTokens]);
+  }, [sceneTokens]);
 
   const syncFromMapSelection = async (silent = false) => {
     const sel = await OBR.player.getSelection();
     if (!sel || sel.length === 0) {
-      if (!silent) showToast("地圖上目前未框選任何單位");
+      if (!silent) showToast("地圖上目前未框選任何棋子");
       return false;
     }
-    const validIds = sel.filter((id) => sortedTokens.some((t) => t.id === id));
+    const validIds = sel.filter((id) => sceneTokens.some((t) => t.id === id));
     if (validIds.length === 0) {
-      if (!silent) showToast("框選的棋子尚未加入先攻清單");
+      if (!silent) showToast("框選的物件非角色棋子");
       return false;
     }
+    const allInInit = validIds.every((id) => initiativeTokens.some((t) => t.id === id));
+    if (!allInInit) setTokenFilter("all");
     setSelectedTokenIds(validIds);
     if (!silent) showToast(`已同步地圖選取 ${validIds.length} 個單位`);
     return true;
   };
 
-  // Auto-select query token, or sync map selection, or fall back to first token
   useEffect(() => {
-    if (initialApplied || sortedTokens.length === 0) return;
+    if (initialApplied || sceneTokens.length === 0) return;
     const initSelect = async () => {
       const params = new URLSearchParams(window.location.search);
-      const targetId = params.get("tokenId");
-      if (targetId && sortedTokens.some((t) => t.id === targetId)) {
-        setSelectedTokenIds([targetId]);
+      const multiIds = (params.get("tokenIds") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((id) => sceneTokens.some((t) => t.id === id));
+      const singleId = params.get("tokenId");
+
+      if (multiIds.length > 0) {
+        setSelectedTokenIds(multiIds);
+        if (!multiIds.every((id) => initiativeTokens.some((t) => t.id === id))) {
+          setTokenFilter("all");
+        }
+      } else if (singleId && sceneTokens.some((t) => t.id === singleId)) {
+        setSelectedTokenIds([singleId]);
+        if (!initiativeTokens.some((t) => t.id === singleId)) {
+          setTokenFilter("all");
+        }
       } else {
         const synced = await syncFromMapSelection(true);
-        if (!synced && sortedTokens[0]) {
-          setSelectedTokenIds([sortedTokens[0].id]);
+        if (!synced) {
+          if (initiativeTokens.length > 0) {
+            setSelectedTokenIds([initiativeTokens[0].id]);
+          } else {
+            setTokenFilter(partyTokens.length > 0 ? "party" : "all");
+            const fallback = partyTokens[0] || sceneTokens[0];
+            if (fallback) setSelectedTokenIds([fallback.id]);
+          }
         }
       }
       setInitialApplied(true);
     };
     initSelect();
-  }, [sortedTokens, initialApplied]);
+  }, [sceneTokens, initiativeTokens, partyTokens, initialApplied]);
 
   const selectedTokens = useMemo(
-    () => sortedTokens.filter((t) => selectedTokenIds.includes(t.id)),
-    [sortedTokens, selectedTokenIds]
+    () => sceneTokens.filter((t) => selectedTokenIds.includes(t.id)),
+    [sceneTokens, selectedTokenIds]
   );
 
-  // Aggregate statuses currently present on the selected tokens
   const activeStatusesOnSelected = useMemo(() => {
     if (selectedTokens.length === 0) return [];
     const byName = new Map<string, TokenStatus>();
     for (const t of selectedTokens) {
-      const meta = t.metadata[getPluginId("metadata")] as any;
+      const meta = t.metadata[initKey] as any;
       const list: TokenStatus[] = Array.isArray(meta?.statuses)
         ? meta.statuses.filter((s: TokenStatus) => s.duration !== 0)
         : [];
@@ -208,7 +289,7 @@ export default function Settings(): JSX.Element {
       }
     }
     return Array.from(byName.values());
-  }, [selectedTokens]);
+  }, [selectedTokens, initKey]);
 
   const handleSelectSingleAndLocate = (tokenId: string) => {
     playClickSound();
@@ -224,7 +305,6 @@ export default function Settings(): JSX.Element {
     );
   };
 
-  // SCHEME A: One-click instant apply or remove on all selected targets
   const handleInstantToggleStatus = async (def: {
     name: string;
     iconKey?: string;
@@ -239,21 +319,27 @@ export default function Settings(): JSX.Element {
     playClickSound();
     const preset = PRESET_DURATIONS[presetIdx] || PRESET_DURATIONS[0];
     const allHaveIt = selectedTokens.every((t) => {
-      const meta = t.metadata[getPluginId("metadata")] as any;
+      const meta = t.metadata[initKey] as any;
       return Array.isArray(meta?.statuses) && meta.statuses.some((s: TokenStatus) => s.name === def.name && s.duration !== 0);
     });
 
+    const casterName = linkedCasterId ? displayNameMap[linkedCasterId] || "施法者" : undefined;
+
     await OBR.scene.items.updateItems(selectedTokenIds, (items) => {
       for (const item of items) {
-        const meta = item.metadata[getPluginId("metadata")] as any;
-        if (!meta) continue;
+        const meta = (item.metadata[initKey] as Record<string, any>) || {};
         const cur: TokenStatus[] = Array.isArray(meta.statuses)
           ? meta.statuses.filter((s: TokenStatus) => s.duration !== 0)
           : [];
         if (allHaveIt) {
-          meta.statuses = cur.filter((s) => s.name !== def.name);
+          const next = cur.filter((s) => s.name !== def.name).map(cleanTokenStatus);
+          if (next.length === 0 && meta.count === undefined) {
+            delete item.metadata[initKey];
+          } else {
+            item.metadata[initKey] = { ...meta, statuses: next };
+          }
         } else {
-          const entry: TokenStatus = {
+          const entry = cleanTokenStatus({
             name: def.name,
             duration: preset.duration,
             unit: preset.unit,
@@ -262,17 +348,19 @@ export default function Settings(): JSX.Element {
             tone: def.tone || "control",
             description: def.description,
             isConcentration: def.name === "專注",
-          };
-          const idx = cur.findIndex((s) => s.name === def.name);
-          if (idx !== -1) cur[idx] = entry;
-          else cur.push(entry);
-          meta.statuses = cur;
+            linkedCasterId: linkedCasterId || undefined,
+            linkedCasterName: casterName,
+          });
+          const next = cur.map(cleanTokenStatus);
+          const idx = next.findIndex((s) => s.name === def.name);
+          if (idx !== -1) next[idx] = entry;
+          else next.push(entry);
+          item.metadata[initKey] = { ...meta, statuses: next };
         }
       }
     });
   };
 
-  // Mutate an existing status across all selected targets immediately
   const mutateActiveStatus = async (
     statusName: string,
     updater: (s: TokenStatus) => TokenStatus | null
@@ -281,7 +369,7 @@ export default function Settings(): JSX.Element {
     playClickSound();
     await OBR.scene.items.updateItems(selectedTokenIds, (items) => {
       for (const item of items) {
-        const meta = item.metadata[getPluginId("metadata")] as any;
+        const meta = item.metadata[initKey] as Record<string, any> | undefined;
         if (!meta || !Array.isArray(meta.statuses)) continue;
         const next: TokenStatus[] = [];
         for (const st of meta.statuses as TokenStatus[]) {
@@ -292,7 +380,11 @@ export default function Settings(): JSX.Element {
           const updated = updater(st);
           if (updated) next.push(updated);
         }
-        meta.statuses = next;
+        if (next.length === 0 && meta.count === undefined) {
+          delete item.metadata[initKey];
+        } else {
+          item.metadata[initKey] = { ...meta, statuses: next };
+        }
       }
     });
   };
@@ -302,11 +394,28 @@ export default function Settings(): JSX.Element {
     playClickSound();
     await OBR.scene.items.updateItems(selectedTokenIds, (items) => {
       for (const item of items) {
-        const meta = item.metadata[getPluginId("metadata")] as any;
-        if (meta) meta.statuses = [];
+        const meta = item.metadata[initKey] as Record<string, any> | undefined;
+        if (!meta) continue;
+        if (meta.count === undefined) {
+          delete item.metadata[initKey];
+        } else {
+          item.metadata[initKey] = { ...meta, statuses: [] };
+        }
       }
     });
     showToast("已清空所選單位狀態");
+  };
+
+  const handlePickGalleryIcon = async () => {
+    playClickSound();
+    try {
+      const assets = await OBR.assets.downloadImages(false);
+      if (assets && assets.length > 0 && (assets[0] as any).image?.url) {
+        setDraftIconUrl((assets[0] as any).image.url);
+      }
+    } catch {
+      // Cancelled asset selection
+    }
   };
 
   const handleSaveCustomStatus = async () => {
@@ -327,14 +436,20 @@ export default function Settings(): JSX.Element {
       name: trimmed,
       category: draftCategory.trim() || "自訂",
       tone: draftTone,
-      iconKey: draftIconUrl ? undefined : draftIconKey,
-      iconUrl: draftIconUrl || undefined,
       description: draftDesc.trim(),
     };
+    if (draftIconUrl) entry.iconUrl = draftIconUrl;
+    else entry.iconKey = draftIconKey;
 
     const nextList = editingCustomName
       ? customStatuses.map((c) => (c.name === editingCustomName ? entry : c))
       : [...customStatuses, entry];
+
+    // Guard room metadata payload budget
+    if (JSON.stringify(nextList).length > 10000) {
+      showToast("自訂狀態圖示總容量過大，請改用向量圖騰或圖庫連結");
+      return;
+    }
 
     setCustomStatuses(nextList);
     await OBR.room.setMetadata({ [getPluginId(CUSTOM_STATUSES_ID)]: nextList });
@@ -353,15 +468,17 @@ export default function Settings(): JSX.Element {
     showToast(`已刪除自訂狀態：${name}`);
   };
 
-  const handleIconUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleIconUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      if (ev.target?.result) setDraftIconUrl(ev.target.result as string);
-    };
-    reader.readAsDataURL(file);
-    e.target.value = "";
+    try {
+      const compressed = await compressStatusIcon(file);
+      setDraftIconUrl(compressed);
+    } catch {
+      showToast("圖片壓縮失敗");
+    } finally {
+      e.target.value = "";
+    }
   };
 
   const handleExportCustom = () => {
@@ -385,6 +502,10 @@ export default function Settings(): JSX.Element {
       try {
         const parsed = JSON.parse(ev.target?.result as string);
         if (!Array.isArray(parsed)) return;
+        if (JSON.stringify(parsed).length > 10000) {
+          showToast("匯入檔案容量超過上限");
+          return;
+        }
         setCustomStatuses(parsed);
         await OBR.room.setMetadata({ [getPluginId(CUSTOM_STATUSES_ID)]: parsed });
         showToast(`已匯入 ${parsed.length} 項自訂狀態`);
@@ -502,18 +623,21 @@ export default function Settings(): JSX.Element {
               fontWeight: "bold",
               bgcolor: showCustomManager ? "#bb99ff" : "rgba(255,255,255,0.08)",
               color: showCustomManager ? "#0f172a" : "white",
+              "&:hover": {
+                bgcolor: showCustomManager ? "#c9adff" : "rgba(255,255,255,0.16)",
+              },
             }}
           >
             {showCustomManager ? "返回套用" : "自訂庫"}
           </Button>
           <input ref={importInputRef} type="file" accept=".json" style={{ display: "none" }} onChange={handleImportCustom} />
           <FloatingHoverCard content="匯入自訂狀態" cardWidth={110}>
-            <IconButton size="small" onClick={() => importInputRef.current?.click()} sx={{ color: "rgba(255,255,255,0.65)" }}>
+            <IconButton size="small" onClick={() => importInputRef.current?.click()} sx={{ color: "rgba(255,255,255,0.65)", "&:hover": { bgcolor: "rgba(255,255,255,0.1)" } }}>
               <UploadIcon fontSize="small" />
             </IconButton>
           </FloatingHoverCard>
           <FloatingHoverCard content="匯出自訂狀態" cardWidth={110}>
-            <IconButton size="small" onClick={handleExportCustom} sx={{ color: "rgba(255,255,255,0.65)" }}>
+            <IconButton size="small" onClick={handleExportCustom} sx={{ color: "rgba(255,255,255,0.65)", "&:hover": { bgcolor: "rgba(255,255,255,0.1)" } }}>
               <DownloadIcon fontSize="small" />
             </IconButton>
           </FloatingHoverCard>
@@ -528,8 +652,8 @@ export default function Settings(): JSX.Element {
       </Stack>
 
       {/* Dual-column body */}
-      <Box sx={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "235px minmax(0, 1fr)", overflow: "hidden" }}>
-        {/* Left: Smart token selector with map sync, auto numbering, and camera focus */}
+      <Box sx={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "245px minmax(0, 1fr)", overflow: "hidden" }}>
+        {/* Left: Target token selector supporting initiative, party, and all scene tokens */}
         <Box
           sx={{
             display: "flex",
@@ -541,7 +665,53 @@ export default function Settings(): JSX.Element {
             overflow: "hidden",
           }}
         >
-          <Stack direction="row" spacing={0.6} mb={1.25}>
+          {/* 3-source scope switcher */}
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: "repeat(3, 1fr)",
+              gap: 0.4,
+              p: 0.35,
+              mb: 1,
+              borderRadius: 99,
+              bgcolor: "rgba(0,0,0,0.34)",
+              flexShrink: 0,
+            }}
+          >
+            {(
+              [
+                { id: "initiative", label: "先攻" },
+                { id: "party", label: "小隊" },
+                { id: "all", label: "全場" },
+              ] as const
+            ).map((tab) => {
+              const active = tokenFilter === tab.id;
+              return (
+                <Button
+                  key={tab.id}
+                  size="small"
+                  onClick={() => {
+                    playClickSound();
+                    setTokenFilter(tab.id);
+                  }}
+                  sx={{
+                    minWidth: 0,
+                    py: 0.3,
+                    borderRadius: 99,
+                    fontSize: 11,
+                    fontWeight: "bold",
+                    bgcolor: active ? "#bb99ff" : "transparent",
+                    color: active ? "#0f172a" : "rgba(255,255,255,0.65)",
+                    "&:hover": { bgcolor: active ? "#c9adff" : "rgba(255,255,255,0.08)" },
+                  }}
+                >
+                  {tab.label}
+                </Button>
+              );
+            })}
+          </Box>
+
+          <Stack direction="row" spacing={0.6} mb={1}>
             <Button
               size="small"
               fullWidth
@@ -557,6 +727,7 @@ export default function Settings(): JSX.Element {
                 bgcolor: "rgba(56,189,248,0.18)",
                 color: "#7dd3fc",
                 whiteSpace: "nowrap",
+                "&:hover": { bgcolor: "rgba(56,189,248,0.32)" },
               }}
             >
               地圖框選
@@ -565,9 +736,9 @@ export default function Settings(): JSX.Element {
               size="small"
               onClick={() => {
                 playClickSound();
-                setSelectedTokenIds(
-                  selectedTokenIds.length === sortedTokens.length ? [] : sortedTokens.map((t) => t.id)
-                );
+                const visIds = visibleTokens.map((t) => t.id);
+                const allVisSelected = visIds.length > 0 && visIds.every((id) => selectedTokenIds.includes(id));
+                setSelectedTokenIds(allVisSelected ? [] : visIds);
               }}
               sx={{
                 borderRadius: 99,
@@ -576,22 +747,23 @@ export default function Settings(): JSX.Element {
                 minWidth: 48,
                 bgcolor: "rgba(255,255,255,0.08)",
                 color: "white",
+                "&:hover": { bgcolor: "rgba(255,255,255,0.18)" },
               }}
             >
-              {selectedTokenIds.length === sortedTokens.length ? "取消" : "全選"}
+              全選
             </Button>
           </Stack>
 
           <Box sx={{ flex: 1, overflowY: "auto", pr: 0.4 }}>
-            {sortedTokens.length === 0 ? (
+            {visibleTokens.length === 0 ? (
               <Typography sx={{ fontSize: 12, color: "rgba(255,255,255,0.4)", textAlign: "center", mt: 6 }}>
-                先攻清單無單位
+                此分類目前無單位
               </Typography>
             ) : (
               <Stack spacing={0.7}>
-                {sortedTokens.map((token) => {
+                {visibleTokens.map((token) => {
                   const isSelected = selectedTokenIds.includes(token.id);
-                  const meta = token.metadata[getPluginId("metadata")] as any;
+                  const meta = token.metadata[initKey] as any;
                   const activeCount = (meta?.statuses || []).filter((s: TokenStatus) => s.duration !== 0).length;
                   const snap = sheetMap[token.id];
                   const numberedName = displayNameMap[token.id] || "未命名";
@@ -609,6 +781,9 @@ export default function Settings(): JSX.Element {
                         cursor: "pointer",
                         bgcolor: isSelected ? "rgba(187,153,255,0.18)" : "rgba(255,255,255,0.04)",
                         border: isSelected ? "1px solid #bb99ff" : "1px solid transparent",
+                        "&:hover": {
+                          bgcolor: isSelected ? "rgba(187,153,255,0.24)" : "rgba(255,255,255,0.08)",
+                        },
                       }}
                     >
                       <Checkbox
@@ -624,9 +799,11 @@ export default function Settings(): JSX.Element {
                           {numberedName}
                         </Typography>
                         <Stack direction="row" spacing={0.6} alignItems="center">
-                          <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: "#94a3b8" }}>
-                            先{meta?.count || 0}
-                          </Typography>
+                          {meta?.count !== undefined && (
+                            <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: "#94a3b8" }}>
+                              先{meta.count}
+                            </Typography>
+                          )}
                           {snap?.hasSheet && snap.maxHp > 0 && (
                             <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: "#34d399" }}>
                               HP {snap.hp}/{snap.maxHp}
@@ -647,7 +824,7 @@ export default function Settings(): JSX.Element {
           </Box>
         </Box>
 
-        {/* Right: Single-page instant-apply combat workshop OR custom status manager */}
+        {/* Right: Single-page instant workshop OR custom status manager */}
         {showCustomManager ? (
           <Box sx={{ p: 2, overflowY: "auto", minWidth: 0 }}>
             <Stack spacing={1.5}>
@@ -670,7 +847,7 @@ export default function Settings(): JSX.Element {
                     />
                   </Stack>
 
-                  <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+                  <Stack direction="row" spacing={0.65} alignItems="center" flexWrap="wrap" useFlexGap>
                     {(["buff", "control", "debuff", "lethal"] as StatusTone[]).map((t) => {
                       const st = STATUS_TONE_STYLES[t];
                       const active = draftTone === t;
@@ -689,19 +866,56 @@ export default function Settings(): JSX.Element {
                             bgcolor: active ? st.bg : "rgba(255,255,255,0.05)",
                             color: active ? st.color : "rgba(255,255,255,0.55)",
                             border: active ? `1px solid ${st.border}` : "1px solid transparent",
+                            "&:hover": { bgcolor: st.bg, color: st.color },
                           }}
                         />
                       );
                     })}
-                    <Button
-                      component="label"
-                      size="small"
-                      sx={{ ml: "auto", borderRadius: 99, fontSize: 11, fontWeight: "bold", bgcolor: "rgba(255,255,255,0.1)", color: "white", px: 1.5 }}
-                    >
-                      {draftIconUrl ? "已選圖片" : "上傳圖片"}
-                      <input type="file" accept="image/*" hidden onChange={handleIconUpload} />
-                    </Button>
+
+                    <Stack direction="row" spacing={0.5} sx={{ ml: "auto" }}>
+                      <Button
+                        size="small"
+                        startIcon={<ImageRoundedIcon sx={{ fontSize: 14 }} />}
+                        onClick={handlePickGalleryIcon}
+                        sx={{
+                          borderRadius: 99,
+                          fontSize: 11,
+                          fontWeight: "bold",
+                          bgcolor: "rgba(187,153,255,0.18)",
+                          color: "#e9d5ff",
+                          px: 1.4,
+                          "&:hover": { bgcolor: "rgba(187,153,255,0.32)" },
+                        }}
+                      >
+                        圖庫選圖
+                      </Button>
+                      <Button
+                        component="label"
+                        size="small"
+                        sx={{
+                          borderRadius: 99,
+                          fontSize: 11,
+                          fontWeight: "bold",
+                          bgcolor: "rgba(255,255,255,0.1)",
+                          color: "white",
+                          px: 1.4,
+                          "&:hover": { bgcolor: "rgba(255,255,255,0.2)" },
+                        }}
+                      >
+                        {draftIconUrl ? "已選圖片" : "本機上傳"}
+                        <input type="file" accept="image/*" hidden onChange={handleIconUpload} />
+                      </Button>
+                    </Stack>
                   </Stack>
+
+                  {draftIconUrl && (
+                    <Stack direction="row" alignItems="center" spacing={1}>
+                      <img src={draftIconUrl} alt="custom" style={{ width: 32, height: 32, borderRadius: "50%", objectFit: "cover" }} />
+                      <Button size="small" onClick={() => setDraftIconUrl("")} sx={{ fontSize: 11, color: "#fda4af" }}>
+                        改回向量圖騰
+                      </Button>
+                    </Stack>
+                  )}
 
                   <Box sx={{ display: "grid", gridTemplateColumns: "repeat(8, 1fr)", gap: 0.75 }}>
                     {VECTOR_ICON_KEYS.map((key) => {
@@ -723,6 +937,7 @@ export default function Settings(): JSX.Element {
                             cursor: "pointer",
                             bgcolor: selected ? "rgba(187,153,255,0.22)" : "rgba(0,0,0,0.25)",
                             border: selected ? "1px solid #bb99ff" : "1px solid transparent",
+                            "&:hover": { bgcolor: "rgba(187,153,255,0.16)" },
                           }}
                         >
                           <StatusIcon iconKey={key} tone={draftTone} size={16} />
@@ -735,7 +950,7 @@ export default function Settings(): JSX.Element {
                     type="text"
                     value={draftDesc}
                     onChange={(e) => setDraftDesc(e.target.value)}
-                    placeholder="規則說明（選填）"
+                    placeholder="規則說明"
                     className="w-full rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs text-white outline-none focus:border-[#bb99ff]"
                   />
 
@@ -759,7 +974,15 @@ export default function Settings(): JSX.Element {
                       startIcon={<AddRoundedIcon />}
                       onClick={handleSaveCustomStatus}
                       disabled={!draftName.trim()}
-                      sx={{ borderRadius: 99, fontSize: 11, fontWeight: "bold", px: 2, bgcolor: "#bb99ff", color: "#0f172a" }}
+                      sx={{
+                        borderRadius: 99,
+                        fontSize: 11,
+                        fontWeight: "bold",
+                        px: 2,
+                        bgcolor: "#bb99ff",
+                        color: "#0f172a",
+                        "&:hover": { bgcolor: "#c9adff" },
+                      }}
                     >
                       {editingCustomName ? "更新" : "新增"}
                     </Button>
@@ -786,7 +1009,7 @@ export default function Settings(): JSX.Element {
                         setDraftIconUrl(c.iconUrl || "");
                         setDraftDesc(c.description || "");
                       }}
-                      sx={{ color: "rgba(255,255,255,0.6)" }}
+                      sx={{ color: "rgba(255,255,255,0.6)", "&:hover": { color: "white" } }}
                     >
                       <ModeEditRoundedIcon fontSize="small" />
                     </IconButton>
@@ -799,12 +1022,12 @@ export default function Settings(): JSX.Element {
             </Stack>
           </Box>
         ) : (
-          <Box sx={{ display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0, p: 1.75, gap: 1.25 }}>
+          <Box sx={{ display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0, p: 1.75, gap: 1.1 }}>
             {/* Top preset duration strip + synced 2024 exhaustion strip */}
             <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" useFlexGap spacing={0.75} sx={{ flexShrink: 0 }}>
-              <Stack direction="row" alignItems="center" spacing={0.5}>
-                <Typography sx={{ fontSize: 11, fontWeight: "bold", color: "rgba(255,255,255,0.55)", mr: 0.25 }}>
-                  預設時效
+              <Stack direction="row" alignItems="center" spacing={0.45}>
+                <Typography sx={{ fontSize: 11, fontWeight: "bold", color: "rgba(255,255,255,0.55)", mr: 0.2 }}>
+                  時效
                 </Typography>
                 {PRESET_DURATIONS.map((p, idx) => (
                   <Chip
@@ -821,6 +1044,9 @@ export default function Settings(): JSX.Element {
                       fontWeight: "bold",
                       bgcolor: presetIdx === idx ? "#bb99ff" : "rgba(255,255,255,0.07)",
                       color: presetIdx === idx ? "#0f172a" : "rgba(255,255,255,0.75)",
+                      "&:hover": {
+                        bgcolor: presetIdx === idx ? "#c9adff" : "rgba(255,255,255,0.16)",
+                      },
                     }}
                   />
                 ))}
@@ -847,7 +1073,10 @@ export default function Settings(): JSX.Element {
                         fontSize: 10,
                         fontWeight: "bold",
                         bgcolor: singleSheet?.exhaustion === lvl ? "#f43f5e" : "rgba(255,255,255,0.08)",
-                        color: singleSheet?.exhaustion === lvl ? "white" : "rgba(255,255,255,0.7)",
+                        color: singleSheet?.exhaustion === lvl ? "white" : "rgba(255,255,255,0.72)",
+                        "&:hover": {
+                          bgcolor: singleSheet?.exhaustion === lvl ? "#fb7185" : "rgba(244,63,94,0.3)",
+                        },
                       }}
                     >
                       {lvl}
@@ -857,8 +1086,50 @@ export default function Settings(): JSX.Element {
               )}
             </Stack>
 
+            {/* Concentration caster binding strip */}
+            <Stack
+              direction="row"
+              alignItems="center"
+              spacing={0.75}
+              sx={{
+                px: 1.25,
+                py: 0.65,
+                borderRadius: 2.5,
+                bgcolor: linkedCasterId ? "rgba(16,185,129,0.14)" : "rgba(0,0,0,0.22)",
+                border: linkedCasterId ? "1px solid rgba(52,211,153,0.45)" : "1px solid rgba(255,255,255,0.08)",
+                flexShrink: 0,
+              }}
+            >
+              <LinkRoundedIcon sx={{ fontSize: 16, color: linkedCasterId ? "#34d399" : "rgba(255,255,255,0.45)" }} />
+              <Typography sx={{ fontSize: 11, fontWeight: "bold", color: linkedCasterId ? "#6ee7b7" : "rgba(255,255,255,0.65)", flexShrink: 0 }}>
+                綁定專注來源
+              </Typography>
+              <select
+                value={linkedCasterId}
+                onChange={(e) => {
+                  playClickSound();
+                  setLinkedCasterId(e.target.value);
+                }}
+                className="flex-1 min-w-0 rounded-full bg-black/40 border border-white/15 px-2.5 py-1 text-xs font-bold text-white outline-none"
+              >
+                <option value="" className="bg-[#222639]">
+                  不綁定，獨立計算時效
+                </option>
+                {sceneTokens.map((t) => {
+                  const snap = sheetMap[t.id];
+                  const concName = snap?.concentratingSpell?.name;
+                  return (
+                    <option key={t.id} value={t.id} className="bg-[#222639]">
+                      {displayNameMap[t.id]}
+                      {concName ? `・專注中：${concName}` : ""}
+                    </option>
+                  );
+                })}
+              </select>
+            </Stack>
+
             {/* Category filter chips */}
-            <Stack direction="row" spacing={0.6} flexWrap="wrap" useFlexGap sx={{ flexShrink: 0 }}>
+            <Stack direction="row" spacing={0.55} flexWrap="wrap" useFlexGap sx={{ flexShrink: 0 }}>
               {categories.map((cat) => (
                 <Chip
                   key={cat}
@@ -873,8 +1144,9 @@ export default function Settings(): JSX.Element {
                     fontSize: 11,
                     fontWeight: "bold",
                     bgcolor: categoryFilter === cat ? "rgba(187,153,255,0.24)" : "rgba(255,255,255,0.05)",
-                    color: categoryFilter === cat ? "#e9d5ff" : "rgba(255,255,255,0.65)",
+                    color: categoryFilter === cat ? "#e9d5ff" : "rgba(255,255,255,0.68)",
                     border: categoryFilter === cat ? "1px solid rgba(187,153,255,0.5)" : "1px solid transparent",
+                    "&:hover": { bgcolor: "rgba(187,153,255,0.2)", color: "white" },
                   }}
                 />
               ))}
@@ -922,7 +1194,7 @@ export default function Settings(): JSX.Element {
                           alignItems: "center",
                           justifyContent: "center",
                           gap: 0.55,
-                          py: 1.15,
+                          py: 1.1,
                           px: 0.5,
                           borderRadius: 2.5,
                           cursor: "pointer",
@@ -930,7 +1202,10 @@ export default function Settings(): JSX.Element {
                           border: isActive ? `1.5px solid ${style.border}` : "1px solid rgba(255,255,255,0.06)",
                           boxShadow: isActive ? style.glow : "none",
                           transition: "all 0.14s",
-                          "&:hover": { bgcolor: isActive ? style.bg : "rgba(255,255,255,0.09)" },
+                          "&:hover": {
+                            bgcolor: isActive ? style.bg : "rgba(255,255,255,0.1)",
+                            borderColor: style.border,
+                          },
                         }}
                       >
                         {immuneCount > 0 && (
@@ -950,11 +1225,11 @@ export default function Settings(): JSX.Element {
             {/* Bottom live active statuses quick-tweak strip */}
             <Box
               sx={{
-                pt: 1.1,
+                pt: 1,
                 borderTop: "1px solid rgba(255,255,255,0.08)",
                 display: "flex",
                 flexDirection: "column",
-                gap: 0.75,
+                gap: 0.65,
                 flexShrink: 0,
               }}
             >
@@ -963,7 +1238,11 @@ export default function Settings(): JSX.Element {
                   作用中狀態即時微調（{activeStatusesOnSelected.length}）
                 </Typography>
                 {activeStatusesOnSelected.length > 0 && (
-                  <Button size="small" onClick={handleClearSelectedStatuses} sx={{ fontSize: 10, color: "#fda4af", minWidth: 0, p: 0 }}>
+                  <Button
+                    size="small"
+                    onClick={handleClearSelectedStatuses}
+                    sx={{ fontSize: 10, color: "#fda4af", minWidth: 0, px: 1, "&:hover": { bgcolor: "rgba(244,63,94,0.16)" } }}
+                  >
                     全部清空
                   </Button>
                 )}
@@ -995,7 +1274,10 @@ export default function Settings(): JSX.Element {
                         }}
                       >
                         <StatusIcon iconKey={st.iconKey || def?.iconKey} iconUrl={st.iconUrl || def?.iconUrl} tone={tone} size={13} />
-                        <Typography sx={{ fontSize: 11, fontWeight: "bold", color: style.color }}>{st.name}</Typography>
+                        <Typography sx={{ fontSize: 11, fontWeight: "bold", color: style.color }}>
+                          {st.name}
+                          {st.linkedCasterName ? `・${st.linkedCasterName}` : ""}
+                        </Typography>
                         <IconButton
                           size="small"
                           onClick={() =>

@@ -8,10 +8,28 @@ const PLAYER_CHAPTERS_PREFIX = "pretty-sordid-initiative/slides-player/";
 const LIVE_SESSION_PREFIX = "pretty-sordid-initiative/slides-live/";
 const CHUNK_SIZE = 3800;
 
+export type SpeakerPosition = "left" | "center" | "right";
+
+export interface SlideCrop {
+  x: number;
+  y: number;
+  scale: number;
+}
+
+export const DEFAULT_SLIDE_CROP: SlideCrop = {
+  x: 50,
+  y: 50,
+  scale: 1,
+};
+
 export interface SlideEntry {
   id: string;
   imageUrl: string;
+  bgCrop?: SlideCrop;
   title?: string;
+  speakerImageUrl?: string;
+  speakerPosition?: SpeakerPosition;
+  speakerCrop?: SlideCrop;
   caption: string;
 }
 
@@ -73,6 +91,12 @@ export function saveUnlockedChapterForPlayer(chapter: SlideshowChapter): void {
       ? existing.map((c) => (c.id === chapter.id ? unlockedChapter : c))
       : [unlockedChapter, ...existing];
   saveLocalChapters(false, next);
+}
+
+// Replace player local library with the exact public chapters pushed by GM
+export function savePlayerLibrary(publicChapters: SlideshowChapter[]): void {
+  const safeList = publicChapters.filter((c) => c.unlocked);
+  saveLocalChapters(false, safeList);
 }
 
 export function saveLiveSession(session: LiveSlideshowSession | null): void {
