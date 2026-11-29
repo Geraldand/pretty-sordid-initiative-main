@@ -6,7 +6,6 @@ import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import AccessTimeRoundedIcon from "@mui/icons-material/AccessTimeRounded";
 import EventNoteRoundedIcon from "@mui/icons-material/EventNoteRounded";
-import HelpOutlineRoundedIcon from "@mui/icons-material/HelpOutlineRounded";
 import RestartAltRoundedIcon from "@mui/icons-material/RestartAltRounded";
 import { getPluginId } from "../helpers/getPluginId";
 import {
@@ -18,6 +17,9 @@ import {
   StoryDeadline,
   parseCollabState,
   saveCollabState,
+  formatClock24,
+  advanceCollabClock,
+  setCollabPeriod,
 } from "../helpers/roomCollabStore";
 import { advanceTimeOnAllTokenStatuses } from "../helpers/characterSheetBridge";
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
@@ -67,56 +69,25 @@ export function TimeCommandModal() {
   };
 
   const handleSelectPeriodDirect = (idx: number) => {
-    if (role !== "GM" || idx === state.timeIndex) return;
-    playClickSound();
-    commit({ ...state, timeIndex: idx });
-  };
-
-  const handleAdvance = async (minutes: number, advanceDays = 0, stepPeriod = false) => {
     if (role !== "GM") return;
     playClickSound();
+    commit(setCollabPeriod(state, idx));
+  };
 
-    const expiredLabels: string[] = [];
-    const nextTimers = state.timers.map((t) => {
-      const rem = Math.max(0, t.remainingMin - minutes);
-      if (t.remainingMin > 0 && rem === 0) expiredLabels.push(t.name);
-      return { ...t, remainingMin: rem };
-    });
+  const handleAdvanceMinutes = async (minutes: number) => {
+    if (role !== "GM" || minutes <= 0) return;
+    playClickSound();
 
-    let nextDay = state.day + advanceDays;
-    let nextTimeIdx = state.timeIndex;
-
-    if (stepPeriod) {
-      nextTimeIdx += 1;
-      if (nextTimeIdx >= TIME_PERIODS.length) {
-        nextTimeIdx = 0;
-        nextDay += 1;
-      }
-    }
-
-    const totalDaysPassed = nextDay - state.day;
-    const reachedDeadlines: string[] = [];
-    const nextDeadlines = state.deadlines.map((d) => {
-      if (totalDaysPassed <= 0) return d;
-      const nextRem = Math.max(0, d.remainingDays - totalDaysPassed);
-      if (d.remainingDays > 0 && nextRem === 0) reachedDeadlines.push(d.title);
-      return { ...d, remainingDays: nextRem };
-    });
-
-    await commit({
-      ...state,
-      day: nextDay,
-      timeIndex: nextTimeIdx,
-      elapsedMinutes: state.elapsedMinutes + minutes,
-      timers: nextTimers,
-      deadlines: nextDeadlines,
-    });
+    const { nextState, expiredTimers, reachedDeadlines } = advanceCollabClock(state, minutes);
+    await commit(nextState);
 
     const expiredStatuses = await advanceTimeOnAllTokenStatuses(minutes);
-    const allNotices = [...expiredLabels, ...expiredStatuses];
+    const allNotices = [...expiredTimers, ...expiredStatuses];
 
     if (reachedDeadlines.length > 0) {
-      OBR.notification.show(`倒數期限已抵達：${reachedDeadlines.join("、")}`, "WARNING").catch(() => {});
+      OBR.notification
+        .show(`倒數期限已抵達：${reachedDeadlines.join("、")}`, "WARNING")
+        .catch(() => {});
     } else if (allNotices.length > 0) {
       OBR.notification.show(`時效結束：${allNotices.join("、")}`, "INFO").catch(() => {});
     }
@@ -149,6 +120,7 @@ export function TimeCommandModal() {
   };
 
   const period = TIME_PERIODS[state.timeIndex] || TIME_PERIODS[0];
+  const clockText = formatClock24(state.minuteOfDay);
 
   return (
     <Box
@@ -162,43 +134,41 @@ export function TimeCommandModal() {
         overflow: "hidden",
       }}
     >
-      {/* Top ambient header */}
+      {/* Top 24-hour ambient header */}
       <Box
         sx={{
           px: 2.5,
-          py: 1.75,
+          py: 1.65,
           background: period.cardGradient,
           borderBottom: "1px solid rgba(255,255,255,0.1)",
           flexShrink: 0,
         }}
       >
-        <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1.25}>
+        <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1.2}>
           <Stack direction="row" alignItems="center" spacing={1}>
             <AccessTimeRoundedIcon sx={{ color: period.accent }} />
             <Typography sx={{ fontSize: 16, fontWeight: 900 }}>時間與歷程</Typography>
-            <FloatingHoverCard
-              cardWidth={250}
-              content={
-                <Box>
-                  <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "#bb99ff", mb: 0.5 }}>
-                    時間連動說明
-                  </Typography>
-                  <Typography sx={{ fontSize: 11, color: "#cbd5e1" }}>
-                    推進分鐘或小時將自動扣除場上分鐘制狀態與火把計時；點擊下方六段時段軸可直接切換晝夜並同步全域背景氛圍。
-                  </Typography>
-                </Box>
-              }
-            >
-              <HelpOutlineRoundedIcon sx={{ fontSize: 16, color: "rgba(255,255,255,0.55)", cursor: "help" }} />
-            </FloatingHoverCard>
+            <Chip
+              size="small"
+              label={`${period.label} ${clockText}`}
+              sx={{
+                height: 24,
+                fontFamily: "monospace",
+                fontWeight: 900,
+                fontSize: 12,
+                bgcolor: "rgba(0,0,0,0.4)",
+                color: period.accent,
+                border: `1px solid ${period.accent}55`,
+              }}
+            />
           </Stack>
 
-          <Stack direction="row" alignItems="center" spacing={1}>
-            <Typography sx={{ fontSize: 12, fontFamily: "monospace", fontWeight: "bold", color: "rgba(255,255,255,0.85)" }}>
-              {Math.floor(state.elapsedMinutes / 60)}h {state.elapsedMinutes % 60}m
+          <Stack direction="row" alignItems="center" spacing={0.75}>
+            <Typography sx={{ fontSize: 11.5, fontFamily: "monospace", fontWeight: "bold", color: "rgba(255,255,255,0.78)" }}>
+              累計 {Math.floor(state.elapsedMinutes / 60)}時 {state.elapsedMinutes % 60}分
             </Typography>
             {role === "GM" && (
-              <FloatingHoverCard content="重置探索累積計時" cardWidth={130}>
+              <FloatingHoverCard content="歸零本次冒險累計計時" cardWidth={145}>
                 <IconButton
                   size="small"
                   onClick={() => {
@@ -224,21 +194,22 @@ export function TimeCommandModal() {
           </Stack>
         </Stack>
 
-        {/* 6-segment visual day/night period selector bar */}
+        {/* 6-segment 4-hour period bar with 24-hour markers */}
         <Box
           sx={{
             display: "grid",
             gridTemplateColumns: "repeat(6, 1fr)",
             gap: 0.5,
             p: 0.45,
-            mb: 1.25,
+            mb: 1.2,
             borderRadius: 99,
-            bgcolor: "rgba(0,0,0,0.34)",
+            bgcolor: "rgba(0,0,0,0.36)",
             border: "1px solid rgba(255,255,255,0.1)",
           }}
         >
           {TIME_PERIODS.map((p, idx) => {
             const active = state.timeIndex === idx;
+            const startHour = String(Math.floor(p.startMinute / 60)).padStart(2, "0");
             return (
               <Button
                 key={p.id}
@@ -252,7 +223,7 @@ export function TimeCommandModal() {
                   fontSize: 11,
                   fontWeight: active ? 900 : 700,
                   bgcolor: active ? p.accent : "transparent",
-                  color: active ? "#0f172a" : "rgba(255,255,255,0.68)",
+                  color: active ? "#0f172a" : "rgba(255,255,255,0.7)",
                   "&.Mui-disabled": {
                     color: active ? "#0f172a" : "rgba(255,255,255,0.5)",
                     bgcolor: active ? p.accent : "transparent",
@@ -263,13 +234,13 @@ export function TimeCommandModal() {
                   },
                 }}
               >
-                {p.label}
+                {p.label} {startHour}
               </Button>
             );
           })}
         </Box>
 
-        {/* Day stepper + Weather + Advance buttons */}
+        {/* Day stepper, weather toggle, and exact minute/hour advance buttons */}
         <Stack direction="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" useFlexGap spacing={1}>
           <Stack direction="row" alignItems="center" spacing={0.75}>
             <Stack
@@ -323,19 +294,19 @@ export function TimeCommandModal() {
           {role === "GM" && (
             <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
               {[
-                { label: "+1m", min: 1, days: 0, period: false },
-                { label: "+10m", min: 10, days: 0, period: false },
-                { label: "+1h", min: 60, days: 0, period: false },
-                { label: "+時段", min: 240, days: 0, period: true },
-                { label: "+1d", min: 1440, days: 1, period: false },
+                { label: "+1分", min: 1 },
+                { label: "+10分", min: 10 },
+                { label: "+1時", min: 60 },
+                { label: "+4時", min: 240 },
+                { label: "+1天", min: 1440 },
               ].map((btn) => (
                 <Button
                   key={btn.label}
                   size="small"
-                  onClick={() => handleAdvance(btn.min, btn.days, btn.period)}
+                  onClick={() => handleAdvanceMinutes(btn.min)}
                   sx={{
                     borderRadius: 99,
-                    minWidth: 44,
+                    minWidth: 46,
                     px: 1.25,
                     py: 0.35,
                     fontSize: 11,
@@ -355,13 +326,18 @@ export function TimeCommandModal() {
         </Stack>
       </Box>
 
-      {/* Two-column body */}
+      {/* Two-column body with clear unit explanations */}
       <Box sx={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "1fr 1fr", overflow: "hidden" }}>
-        {/* Left: Story Deadlines */}
+        {/* Left: Day-based Story Deadlines */}
         <Box sx={{ p: 2, borderRight: "1px solid rgba(255,255,255,0.08)", display: "flex", flexDirection: "column", minHeight: 0 }}>
-          <Stack direction="row" alignItems="center" spacing={0.75} mb={1.25}>
-            <EventNoteRoundedIcon sx={{ fontSize: 17, color: "#fb7185" }} />
-            <Typography sx={{ fontSize: 13, fontWeight: 900 }}>劇情倒數</Typography>
+          <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1.2}>
+            <Stack direction="row" alignItems="center" spacing={0.75}>
+              <EventNoteRoundedIcon sx={{ fontSize: 17, color: "#fb7185" }} />
+              <Typography sx={{ fontSize: 13, fontWeight: 900 }}>劇情天數倒數</Typography>
+            </Stack>
+            <Typography sx={{ fontSize: 10, color: "rgba(255,255,255,0.5)" }}>
+              跨午夜 00:00 自動扣 1 天
+            </Typography>
           </Stack>
 
           {role === "GM" && (
@@ -370,12 +346,12 @@ export function TimeCommandModal() {
                 type="text"
                 value={deadlineTitle}
                 onChange={(e) => setDeadlineTitle(e.target.value)}
-                placeholder="事件名稱"
+                placeholder="例如：血月儀式、商隊啟程"
                 className="flex-1 min-w-0 rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs font-bold text-white outline-none focus:border-[#bb99ff]"
               />
               <Stack direction="row" alignItems="center" sx={{ bgcolor: "rgba(0,0,0,0.35)", borderRadius: 99, px: 0.5, border: "1px solid rgba(255,255,255,0.12)" }}>
                 <Button size="small" onClick={() => setDeadlineDays((v) => Math.max(1, v - 1))} sx={{ minWidth: 22, p: 0, color: "white" }}>-</Button>
-                <Typography sx={{ fontSize: 11, fontWeight: "bold", fontFamily: "monospace", px: 0.4 }}>{deadlineDays}d</Typography>
+                <Typography sx={{ fontSize: 11, fontWeight: "bold", fontFamily: "monospace", px: 0.4 }}>{deadlineDays}天</Typography>
                 <Button size="small" onClick={() => setDeadlineDays((v) => v + 1)} sx={{ minWidth: 22, p: 0, color: "white" }}>+</Button>
               </Stack>
               <IconButton size="small" onClick={handleAddDeadline} sx={{ bgcolor: "#fb7185", color: "#0f172a", "&:hover": { bgcolor: "#fda4af" } }}>
@@ -387,7 +363,7 @@ export function TimeCommandModal() {
           <Box sx={{ flex: 1, overflowY: "auto", pr: 0.5 }}>
             {state.deadlines.length === 0 ? (
               <Typography sx={{ textAlign: "center", fontSize: 12, color: "rgba(255,255,255,0.35)", py: 6 }}>
-                無倒數事件
+                無天數倒數項目
               </Typography>
             ) : (
               <Stack spacing={1}>
@@ -406,10 +382,50 @@ export function TimeCommandModal() {
                     >
                       <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.6}>
                         <Typography sx={{ fontSize: 13, fontWeight: 900, color: "white" }}>{d.title}</Typography>
-                        <Stack direction="row" alignItems="center" spacing={0.5}>
+                        <Stack direction="row" alignItems="center" spacing={0.35}>
+                          {role === "GM" && (
+                            <Button
+                              size="small"
+                              onClick={() => {
+                                playClickSound();
+                                commit({
+                                  ...state,
+                                  deadlines: state.deadlines.map((x) =>
+                                    x.id === d.id ? { ...x, remainingDays: Math.max(0, x.remainingDays - 1) } : x
+                                  ),
+                                });
+                              }}
+                              sx={{ minWidth: 20, p: 0, color: "rgba(255,255,255,0.7)" }}
+                            >
+                              -
+                            </Button>
+                          )}
                           <Typography sx={{ fontSize: 11, fontFamily: "monospace", fontWeight: 900, color: d.color }}>
-                            {done ? "抵達" : `${d.remainingDays} 天`}
+                            {done ? "期限抵達" : `剩 ${d.remainingDays} 天`}
                           </Typography>
+                          {role === "GM" && (
+                            <Button
+                              size="small"
+                              onClick={() => {
+                                playClickSound();
+                                commit({
+                                  ...state,
+                                  deadlines: state.deadlines.map((x) =>
+                                    x.id === d.id
+                                      ? {
+                                          ...x,
+                                          remainingDays: x.remainingDays + 1,
+                                          maxDays: Math.max(x.maxDays, x.remainingDays + 1),
+                                        }
+                                      : x
+                                  ),
+                                });
+                              }}
+                              sx={{ minWidth: 20, p: 0, color: "rgba(255,255,255,0.7)" }}
+                            >
+                              +
+                            </Button>
+                          )}
                           {role === "GM" && (
                             <IconButton
                               size="small"
@@ -435,11 +451,16 @@ export function TimeCommandModal() {
           </Box>
         </Box>
 
-        {/* Right: Minute Timers */}
+        {/* Right: Minute-based Torch and Spell Timers */}
         <Box sx={{ p: 2, display: "flex", flexDirection: "column", minHeight: 0 }}>
-          <Stack direction="row" alignItems="center" spacing={0.75} mb={1.25}>
-            <AccessTimeRoundedIcon sx={{ fontSize: 17, color: "#bb99ff" }} />
-            <Typography sx={{ fontSize: 13, fontWeight: 900 }}>法術與火把計時</Typography>
+          <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1.2}>
+            <Stack direction="row" alignItems="center" spacing={0.75}>
+              <AccessTimeRoundedIcon sx={{ fontSize: 17, color: "#bb99ff" }} />
+              <Typography sx={{ fontSize: 13, fontWeight: 900 }}>法術與火把計時</Typography>
+            </Stack>
+            <Typography sx={{ fontSize: 10, color: "rgba(255,255,255,0.5)" }}>
+              推進時間自動扣除
+            </Typography>
           </Stack>
 
           {role === "GM" && (
@@ -448,8 +469,8 @@ export function TimeCommandModal() {
                 {[
                   { name: "火把", min: 60 },
                   { name: "油燈", min: 360 },
-                  { name: "短法術", min: 10 },
-                  { name: "長法術", min: 60 },
+                  { name: "10 分鐘法術", min: 10 },
+                  { name: "1 小時法術", min: 60 },
                 ].map((p) => (
                   <Chip
                     key={p.name}
@@ -473,12 +494,12 @@ export function TimeCommandModal() {
                   type="text"
                   value={timerName}
                   onChange={(e) => setTimerName(e.target.value)}
-                  placeholder="計時名稱"
+                  placeholder="自訂計時名稱"
                   className="flex-1 min-w-0 rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs font-bold text-white outline-none focus:border-[#bb99ff]"
                 />
                 <Stack direction="row" alignItems="center" sx={{ bgcolor: "rgba(0,0,0,0.35)", borderRadius: 99, px: 0.5, border: "1px solid rgba(255,255,255,0.12)" }}>
                   <Button size="small" onClick={() => setTimerMin((v) => Math.max(10, v - 10))} sx={{ minWidth: 22, p: 0, color: "white" }}>-</Button>
-                  <Typography sx={{ fontSize: 11, fontWeight: "bold", fontFamily: "monospace", px: 0.4 }}>{timerMin}m</Typography>
+                  <Typography sx={{ fontSize: 11, fontWeight: "bold", fontFamily: "monospace", px: 0.4 }}>{timerMin}分</Typography>
                   <Button size="small" onClick={() => setTimerMin((v) => v + 10)} sx={{ minWidth: 22, p: 0, color: "white" }}>+</Button>
                 </Stack>
                 <IconButton
@@ -498,7 +519,7 @@ export function TimeCommandModal() {
           <Box sx={{ flex: 1, overflowY: "auto", pr: 0.5 }}>
             {state.timers.length === 0 ? (
               <Typography sx={{ textAlign: "center", fontSize: 12, color: "rgba(255,255,255,0.35)", py: 6 }}>
-                無計時項目
+                無分鐘計時項目
               </Typography>
             ) : (
               <Stack spacing={1}>
@@ -519,10 +540,29 @@ export function TimeCommandModal() {
                         <Typography sx={{ fontSize: 13, fontWeight: "bold", color: expired ? "#fda4af" : "white" }}>
                           {t.name}
                         </Typography>
-                        <Stack direction="row" alignItems="center" spacing={0.5}>
+                        <Stack direction="row" alignItems="center" spacing={0.4}>
                           <Typography sx={{ fontSize: 11, fontFamily: "monospace", fontWeight: "bold", color: expired ? "#fb7185" : "#bb99ff" }}>
-                            {expired ? "結束" : `${t.remainingMin} 分`}
+                            {expired ? "已結束" : `剩 ${t.remainingMin} 分`}
                           </Typography>
+                          {role === "GM" && (
+                            <FloatingHoverCard content="重置補滿計時" cardWidth={100}>
+                              <IconButton
+                                size="small"
+                                onClick={() => {
+                                  playClickSound();
+                                  commit({
+                                    ...state,
+                                    timers: state.timers.map((x) =>
+                                      x.id === t.id ? { ...x, remainingMin: x.maxMin } : x
+                                    ),
+                                  });
+                                }}
+                                sx={{ p: 0.2, color: "rgba(255,255,255,0.5)", "&:hover": { color: "#34d399" } }}
+                              >
+                                <RestartAltRoundedIcon sx={{ fontSize: 14 }} />
+                              </IconButton>
+                            </FloatingHoverCard>
+                          )}
                           {role === "GM" && (
                             <IconButton
                               size="small"

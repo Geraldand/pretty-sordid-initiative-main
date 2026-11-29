@@ -9,14 +9,23 @@ import {
 import { getBoundTokenId } from "./helpers/roomCollabStore";
 import {
   SLIDESHOW_MODAL_ID,
+  MAP_THEATER_MODAL_ID,
+  THEATER_LOCK_CHANNEL_NAME,
+  THEATER_RETURN_BAR_ID,
+  LiveTheaterBeacon,
   subscribeSlideshowBroadcast,
   sendSlideshowBroadcast,
   loadChaptersFromIDB,
   saveUnlockedChapterForPlayer,
   savePlayerLibrary,
   saveLiveSession,
+  loadLiveSession,
+  loadMapTheaterCache,
+  parseLiveTheaterBeacon,
+  setLiveTheaterBeacon,
+  openAdaptiveTheaterModal,
 } from "./helpers/slideshowStore";
-import { playSwitchSound, playTurnSound } from "./helpers/sound";
+import { playSwitchSound, playTurnSound, playHealingSound } from "./helpers/sound";
 
 const TOAST_ID = getPluginId("turn-toast");
 const COMBAT_EVENTS_META_KEY = getPluginId("combatEvents");
@@ -29,6 +38,13 @@ let initiativeWriteQueue: Promise<void> = Promise.resolve();
 let concCheckTimer: ReturnType<typeof setTimeout> | null = null;
 const prevConcentratingMap = new Map<string, string>();
 let hasSeededConcentration = false;
+
+// Force-lock, temporary release, and refresh-recovery state for active theater broadcasts
+let activeBeacon: LiveTheaterBeacon | null = null;
+let lastModalHeartbeat = 0;
+let reopenLockTimer: ReturnType<typeof setTimeout> | null = null;
+let lockWatchInterval: ReturnType<typeof setInterval> | null = null;
+let lastOpenedBeaconStamp = 0;
 
 interface ActiveMeta {
   active: boolean;
@@ -44,6 +60,70 @@ interface CombatEventMeta {
 
 function isMetadata(metadata: unknown): metadata is ActiveMeta {
   return isPlainObject(metadata) && typeof metadata.active === "boolean";
+}
+
+function isBeaconTargetedAtMe(beacon: LiveTheaterBeacon | null): boolean {
+  if (!beacon || !beacon.active || currentRole === "GM") return false;
+  const targets = Array.isArray(beacon.targetPlayerIds) ? beacon.targetPlayerIds : ["ALL"];
+  return targets.includes("ALL") || (Boolean(currentPlayerId) && targets.includes(currentPlayerId));
+}
+
+function isPausedForMe(beacon: LiveTheaterBeacon | null): boolean {
+  if (!beacon || !currentPlayerId) return false;
+  const paused = Array.isArray(beacon.pausedPlayerIds) ? beacon.pausedPlayerIds : [];
+  return paused.includes("ALL") || paused.includes(currentPlayerId);
+}
+
+function isStrictlyLockedForMe(beacon: LiveTheaterBeacon | null): boolean {
+  return isBeaconTargetedAtMe(beacon) && !isPausedForMe(beacon);
+}
+
+function openReturnBarPopover() {
+  OBR.popover
+    .open({
+      id: THEATER_RETURN_BAR_ID,
+      url: "/src/action/action.html?returnbar=true",
+      height: 60,
+      width: 340,
+      disableClickAway: true,
+      anchorOrigin: { horizontal: "CENTER", vertical: "TOP" },
+      transformOrigin: { horizontal: "CENTER", vertical: "TOP" },
+    })
+    .catch(() => {});
+}
+
+async function openLockedTheaterForBeacon(beacon: LiveTheaterBeacon): Promise<void> {
+  OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
+  if (beacon.mode === "map") {
+    await openAdaptiveTheaterModal(MAP_THEATER_MODAL_ID, "maptheater=true&role=player");
+  } else {
+    await openAdaptiveTheaterModal(SLIDESHOW_MODAL_ID, "slideshow=true&mode=live");
+  }
+  lastModalHeartbeat = Date.now();
+}
+
+function stopLockWatch() {
+  if (reopenLockTimer) {
+    clearTimeout(reopenLockTimer);
+    reopenLockTimer = null;
+  }
+  if (lockWatchInterval) {
+    clearInterval(lockWatchInterval);
+    lockWatchInterval = null;
+  }
+}
+
+function startLockWatch() {
+  if (lockWatchInterval) return;
+  lockWatchInterval = setInterval(() => {
+    if (!isStrictlyLockedForMe(activeBeacon)) {
+      stopLockWatch();
+      return;
+    }
+    if (Date.now() - lastModalHeartbeat > 2200 && activeBeacon) {
+      openLockedTheaterForBeacon(activeBeacon).catch(() => {});
+    }
+  }, 1500);
 }
 
 function openPersistentTurnBanner() {
@@ -108,6 +188,86 @@ async function syncConcentrationCascade(items: Item[], seedOnly = false): Promis
 }
 
 OBR.onReady(() => {
+  try {
+    const lockChannel = new BroadcastChannel(THEATER_LOCK_CHANNEL_NAME);
+    lockChannel.onmessage = (event) => {
+      const msg = event.data as { type?: string; mode?: string } | undefined;
+      if (!msg || !msg.type) return;
+      if (msg.type === "HEARTBEAT") {
+        lastModalHeartbeat = Date.now();
+      } else if (msg.type === "CLOSED") {
+        if (isStrictlyLockedForMe(activeBeacon) && activeBeacon) {
+          if (reopenLockTimer) clearTimeout(reopenLockTimer);
+          const targetBeacon = activeBeacon;
+          reopenLockTimer = setTimeout(() => {
+            if (isStrictlyLockedForMe(activeBeacon)) {
+              openLockedTheaterForBeacon(targetBeacon).catch(() => {});
+            }
+          }, 140);
+        }
+      }
+    };
+  } catch {
+    // Interval fallback handles recovery if BroadcastChannel is unavailable
+  }
+
+  const applyTheaterBeacon = async (roomMeta: Record<string, any>) => {
+    const nextBeacon = parseLiveTheaterBeacon(roomMeta);
+    const wasTargeted = isBeaconTargetedAtMe(activeBeacon);
+    const wasLocked = isStrictlyLockedForMe(activeBeacon);
+    activeBeacon = nextBeacon;
+    const nowTargeted = isBeaconTargetedAtMe(nextBeacon);
+    const nowPaused = isPausedForMe(nextBeacon);
+    const nowLocked = isStrictlyLockedForMe(nextBeacon);
+
+    if (nowTargeted && nowPaused) {
+      // Player is temporarily released by DM to roll dice or check character sheet
+      stopLockWatch();
+      lastModalHeartbeat = 0;
+      OBR.modal.close(SLIDESHOW_MODAL_ID).catch(() => {});
+      OBR.modal.close(MAP_THEATER_MODAL_ID).catch(() => {});
+      openReturnBarPopover();
+      return;
+    }
+
+    if (nowLocked && nextBeacon) {
+      OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
+      startLockWatch();
+      const shouldTriggerOpen =
+        !wasLocked ||
+        nextBeacon.updatedAt !== lastOpenedBeaconStamp ||
+        Date.now() - lastModalHeartbeat > 2200;
+
+      if (shouldTriggerOpen) {
+        lastOpenedBeaconStamp = nextBeacon.updatedAt;
+        if (nextBeacon.mode === "slideshow") {
+          const cached = loadLiveSession();
+          if (!cached || (nextBeacon.chapterId && cached.chapter.id !== nextBeacon.chapterId)) {
+            sendSlideshowBroadcast({
+              type: "SLIDESHOW_REQUEST_LIVE_STATE",
+              requesterId: currentPlayerId,
+            }).catch(() => {});
+          } else if (nextBeacon.slideIndex !== undefined && cached.slideIndex !== nextBeacon.slideIndex) {
+            saveLiveSession({ ...cached, slideIndex: nextBeacon.slideIndex });
+          }
+        } else if (nextBeacon.mode === "map") {
+          sendSlideshowBroadcast({
+            type: "MAP_THEATER_REQUEST_STATE",
+            requesterId: currentPlayerId,
+          }).catch(() => {});
+        }
+        await openLockedTheaterForBeacon(nextBeacon).catch(() => {});
+      }
+    } else if (wasTargeted && !nowTargeted) {
+      stopLockWatch();
+      lastOpenedBeaconStamp = 0;
+      saveLiveSession(null);
+      OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
+      OBR.modal.close(SLIDESHOW_MODAL_ID).catch(() => {});
+      OBR.modal.close(MAP_THEATER_MODAL_ID).catch(() => {});
+    }
+  };
+
   const seedInitialSceneState = async () => {
     const ready = await OBR.scene.isReady();
     if (!ready) {
@@ -118,7 +278,6 @@ OBR.onReady(() => {
     const items = await OBR.scene.items.getItems();
     await syncConcentrationCascade(items, true);
 
-    // Clean up any leftover map status badge shapes from earlier builds
     if (currentRole === "GM") {
       const badgeKey = getPluginId("statusBadge");
       const leftoverIds = items
@@ -130,18 +289,24 @@ OBR.onReady(() => {
     }
   };
 
-  Promise.all([OBR.player.getRole(), OBR.player.getId()]).then(([role, pid]) => {
-    currentRole = role;
-    currentPlayerId = pid;
-    seedInitialSceneState();
+  Promise.all([OBR.player.getRole(), OBR.player.getId(), OBR.room.getMetadata()]).then(
+    ([role, pid, roomMeta]) => {
+      currentRole = role;
+      currentPlayerId = pid;
+      seedInitialSceneState();
+      applyTheaterBeacon(roomMeta);
 
-    // Ask GM for currently public slideshow chapters when a player joins late
-    if (role === "PLAYER") {
-      sendSlideshowBroadcast({
-        type: "SLIDESHOW_REQUEST_LIBRARY",
-        requesterId: pid,
-      }).catch(() => {});
+      if (role === "PLAYER") {
+        sendSlideshowBroadcast({
+          type: "SLIDESHOW_REQUEST_LIBRARY",
+          requesterId: pid,
+        }).catch(() => {});
+      }
     }
+  );
+
+  OBR.room.onMetadataChange((roomMeta) => {
+    applyTheaterBeacon(roomMeta);
   });
 
   OBR.scene.onReadyChange(() => {
@@ -155,7 +320,6 @@ OBR.onReady(() => {
     currentPlayerId = player.id;
   });
 
-  // Record dice initiative broadcasts sequentially in background
   OBR.broadcast.onMessage("rodeo.owlbear.dice/initiative-result", (event) => {
     if (currentRole !== "GM") return;
     const payload = event.data as { tokenId?: string; total?: number } | undefined;
@@ -185,24 +349,97 @@ OBR.onReady(() => {
       });
   });
 
-  // Handle slideshow presentations, manual library sync, and late-joiner requests
+  // Handle slideshow, rest audio, live recovery, and player return requests
   subscribeSlideshowBroadcast(async (payload) => {
     if (!payload || !payload.type) return;
 
-    if (payload.type === "SLIDESHOW_REQUEST_LIBRARY" && currentRole === "GM") {
-      const chapters = await loadChaptersFromIDB(true);
-      const publicOnly = chapters.filter((c) => c.unlocked);
-      if (publicOnly.length > 0) {
-        await sendSlideshowBroadcast({
-          type: "SLIDESHOW_SYNC_LIBRARY",
-          chapters: publicOnly,
-          targetPlayerIds: payload.requesterId ? [payload.requesterId] : ["ALL"],
-        });
+    // Play rest healing chime on all player clients when GM completes short or long rest
+    if (payload.type === "REST_TIME_SOUND") {
+      if (currentRole !== "GM") {
+        playHealingSound();
+        if (typeof payload.label === "string" && payload.label) {
+          OBR.notification.show(payload.label, "INFO").catch(() => {});
+        }
       }
       return;
     }
 
-    if (currentRole === "GM") return;
+    if (currentRole === "GM") {
+      if (payload.type === "THEATER_PLAYER_RETURN" && typeof payload.playerId === "string") {
+        const roomMeta = await OBR.room.getMetadata();
+        const beacon = parseLiveTheaterBeacon(roomMeta);
+        if (!beacon || !beacon.active) return;
+        const currentPaused = Array.isArray(beacon.pausedPlayerIds) ? beacon.pausedPlayerIds : [];
+        let nextPaused: string[];
+        if (currentPaused.includes("ALL")) {
+          const players = await OBR.party.getPlayers();
+          nextPaused = players.map((p) => p.id).filter((id) => id !== payload.playerId);
+        } else {
+          nextPaused = currentPaused.filter((id) => id !== payload.playerId);
+        }
+        await setLiveTheaterBeacon({
+          ...beacon,
+          pausedPlayerIds: nextPaused,
+          updatedAt: Date.now(),
+        });
+        return;
+      }
+
+      if (payload.type === "SLIDESHOW_REQUEST_LIBRARY") {
+        const chapters = await loadChaptersFromIDB(true);
+        const publicOnly = chapters.filter((c) => c.unlocked);
+        if (publicOnly.length > 0) {
+          await sendSlideshowBroadcast({
+            type: "SLIDESHOW_SYNC_LIBRARY",
+            chapters: publicOnly,
+            targetPlayerIds: payload.requesterId ? [payload.requesterId] : ["ALL"],
+          });
+        }
+        return;
+      }
+
+      if (payload.type === "SLIDESHOW_REQUEST_LIVE_STATE") {
+        const roomMeta = await OBR.room.getMetadata();
+        const beacon = parseLiveTheaterBeacon(roomMeta);
+        if (!beacon || beacon.mode !== "slideshow") return;
+
+        let live = loadLiveSession();
+        if (!live && beacon.chapterId) {
+          const allChapters = await loadChaptersFromIDB(true);
+          const found = allChapters.find((c) => c.id === beacon.chapterId);
+          if (found) {
+            live = {
+              chapter: found,
+              slideIndex: beacon.slideIndex || 0,
+              targetPlayerIds: beacon.targetPlayerIds,
+              presenterId: currentPlayerId,
+            };
+          }
+        }
+        if (live) {
+          await sendSlideshowBroadcast({
+            type: "SLIDESHOW_PRESENT",
+            chapter: live.chapter,
+            slideIndex: beacon.slideIndex ?? live.slideIndex ?? 0,
+            targetPlayerIds: payload.requesterId ? [payload.requesterId] : live.targetPlayerIds,
+          });
+        }
+        return;
+      }
+
+      if (payload.type === "MAP_THEATER_REQUEST_STATE") {
+        const cachedMap = loadMapTheaterCache();
+        if (cachedMap) {
+          await sendSlideshowBroadcast({
+            type: "MAP_THEATER_SYNC",
+            state: cachedMap,
+            targetPlayerIds: payload.requesterId ? [payload.requesterId] : ["ALL"],
+          });
+        }
+        return;
+      }
+      return;
+    }
 
     const targets: string[] = Array.isArray(payload.targetPlayerIds) ? payload.targetPlayerIds : ["ALL"];
     const isTargeted = targets.includes("ALL") || targets.includes(currentPlayerId);
@@ -214,6 +451,7 @@ OBR.onReady(() => {
     }
 
     if (payload.type === "SLIDESHOW_PRESENT" && payload.chapter) {
+      if (isPausedForMe(activeBeacon)) return;
       playSwitchSound();
       if (payload.chapter.unlocked) {
         saveUnlockedChapterForPlayer(payload.chapter);
@@ -225,20 +463,17 @@ OBR.onReady(() => {
         presenterId: "GM",
       });
 
-      const [vw, vh] = await Promise.all([OBR.viewport.getWidth(), OBR.viewport.getHeight()]);
-      const width = Math.min(980, Math.max(580, Math.floor(vw * 0.9)));
-      const height = Math.min(680, Math.max(460, Math.floor(vh * 0.86)));
-
-      await OBR.modal.open({
-        id: SLIDESHOW_MODAL_ID,
-        url: "/src/action/action.html?slideshow=true&mode=live",
-        width,
-        height,
-        fullScreen: false,
-      });
+      await openAdaptiveTheaterModal(SLIDESHOW_MODAL_ID, "slideshow=true&mode=live");
+      lastModalHeartbeat = Date.now();
     } else if (payload.type === "SLIDESHOW_CLOSE") {
+      stopLockWatch();
       saveLiveSession(null);
+      OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
       OBR.modal.close(SLIDESHOW_MODAL_ID).catch(() => {});
+    } else if (payload.type === "MAP_THEATER_CLOSE") {
+      stopLockWatch();
+      OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
+      OBR.modal.close(MAP_THEATER_MODAL_ID).catch(() => {});
     }
   });
 
@@ -302,7 +537,6 @@ OBR.onReady(() => {
       focusItem(activeItem.id, false).catch(() => {});
       openPersistentTurnBanner();
 
-      // Trigger dedicated personal turn alert when bound player token becomes active
       const myTokenId = getBoundTokenId();
       if (myTokenId && myTokenId === activeItem.id) {
         playTurnSound();

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import OBR, { isImage, Metadata } from "@owlbear-rodeo/sdk";
 import BoltRoundedIcon from "@mui/icons-material/BoltRounded";
 import SkipPreviousRoundedIcon from "@mui/icons-material/SkipPreviousRounded";
@@ -31,6 +31,10 @@ export function TurnToast() {
   const [customStatuses, setCustomStatuses] = useState<CustomStatusDef[]>([]);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [isStepping, setIsStepping] = useState(false);
+  const [shouldMarquee, setShouldMarquee] = useState(false);
+
+  const statusContainerRef = useRef<HTMLDivElement | null>(null);
+  const statusContentRef = useRef<HTMLDivElement | null>(null);
   const order = useOrder();
 
   useEffect(() => {
@@ -92,108 +96,21 @@ export function TurnToast() {
   const sortedItems = sortFromOrder(initiativeItems, order);
   const activeEvent = combatEvents.find((e) => e.active) || null;
   const activeIndex = sortedItems.findIndex((i) => i.active);
+  const currentItem = activeIndex !== -1 ? sortedItems[activeIndex] : null;
+  const nextOne =
+    activeIndex !== -1 && sortedItems.length > 1
+      ? sortedItems[(activeIndex + 1) % sortedItems.length]
+      : null;
+  const nextTwo =
+    activeIndex !== -1 && sortedItems.length > 2
+      ? sortedItems[(activeIndex + 2) % sortedItems.length]
+      : null;
 
-  useEffect(() => {
-    if (hasLoaded && !activeEvent && (activeIndex === -1 || sortedItems.length === 0)) {
-      OBR.popover.close(getPluginId("turn-toast")).catch(() => {});
-    }
-  }, [hasLoaded, activeEvent, activeIndex, sortedItems.length]);
-
-  const handleInspect = (tokenId: string) => {
-    playClickSound();
-    openCenteredSubModal(
-      UNIT_INSPECT_MODAL_ID,
-      `inspect=true&id=${encodeURIComponent(tokenId)}`,
-      460,
-      620
-    );
-  };
-
-  const handleQuickStep = async (next: boolean) => {
-    if (role !== "GM" || isStepping) return;
-    playClickSound();
-    setIsStepping(true);
-    try {
-      await stepCombatTurnFromScene(next);
-    } finally {
-      setIsStepping(false);
-    }
-  };
-
-  const renderDmStepControls = () =>
-    role === "GM" ? (
-      <div className="flex items-center gap-0.5 pl-2 border-l border-white/10 shrink-0">
-        <button
-          type="button"
-          disabled={isStepping}
-          onClick={() => handleQuickStep(false)}
-          title="上一位"
-          className="w-6 h-6 rounded-lg flex items-center justify-center text-white/65 hover:text-white hover:bg-white/10 transition-colors outline-none"
-        >
-          <SkipPreviousRoundedIcon sx={{ fontSize: 17 }} />
-        </button>
-        <button
-          type="button"
-          disabled={isStepping}
-          onClick={() => handleQuickStep(true)}
-          title="下一位"
-          className="w-6 h-6 rounded-lg flex items-center justify-center text-[#bb99ff] hover:text-[#0f172a] hover:bg-[#bb99ff] transition-colors outline-none"
-        >
-          <SkipNextRoundedIcon sx={{ fontSize: 17 }} />
-        </button>
-      </div>
-    ) : null;
-
-  // Dedicated amber alert banner for active Lair or Timed Combat Events
-  if (activeEvent) {
-    return (
-      <div className="relative flex h-full w-full items-center justify-between gap-2.5 overflow-hidden rounded-xl border border-amber-400/60 bg-gradient-to-r from-[#3a2812] via-[#2b2236] to-[#1e2235] px-4 py-2 text-white shadow-2xl">
-        <div className="flex items-center gap-3 min-w-0 flex-1">
-          <div className="w-10 h-10 rounded-full bg-amber-500/25 border border-amber-400/60 flex items-center justify-center text-amber-300 shrink-0 shadow-md">
-            <BoltRoundedIcon />
-          </div>
-          <div className="flex flex-col min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-black text-amber-300 tracking-wide">巢穴與環境觸發</span>
-              <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-black/35 text-amber-200">
-                順位 {activeEvent.count}
-              </span>
-            </div>
-            <span className="truncate text-base font-black text-amber-100">{activeEvent.name}</span>
-          </div>
-        </div>
-
-        <span className="px-2.5 py-1 rounded-lg bg-black/35 border border-amber-400/30 text-xs font-mono font-bold text-amber-200 shrink-0">
-          {activeEvent.duration < 0 ? "每輪" : `剩 ${activeEvent.duration} 輪`}
-        </span>
-
-        {renderDmStepControls()}
-
-        <button
-          type="button"
-          onClick={() => OBR.popover.close(getPluginId("turn-toast"))}
-          className="w-6 h-6 rounded-lg flex items-center justify-center text-white/50 hover:text-white hover:bg-white/10 transition-colors outline-none shrink-0"
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M18 6 6 18" />
-            <path d="m6 6 12 12" />
-          </svg>
-        </button>
-      </div>
-    );
-  }
-
-  if (activeIndex === -1 || sortedItems.length === 0) return null;
-
-  const currentItem = sortedItems[activeIndex];
-  const nextOne = sortedItems.length > 1 ? sortedItems[(activeIndex + 1) % sortedItems.length] : null;
-  const nextTwo = sortedItems.length > 2 ? sortedItems[(activeIndex + 2) % sortedItems.length] : null;
-  const activeStatuses = (currentItem.statuses || []).filter((s) => s.duration !== 0);
-  const currentSheet = sheetMap[currentItem.id];
+  const activeStatuses = currentItem
+    ? (currentItem.statuses || []).filter((s) => s.duration !== 0)
+    : [];
+  const currentSheet = currentItem ? sheetMap[currentItem.id] : undefined;
   const sheetConc = currentSheet?.concentratingSpell || null;
-  const myBoundTokenId = getBoundTokenId();
-  const isMyTurn = Boolean(myBoundTokenId && myBoundTokenId === currentItem.id);
-  const isMeOnDeck = Boolean(myBoundTokenId && nextOne && myBoundTokenId === nextOne.id);
 
   const badgeNodes: Array<{
     key: string;
@@ -240,10 +157,137 @@ export function TurnToast() {
     });
   }
 
-  const shouldMarquee = badgeNodes.length > 3;
+  const badgeSignature = badgeNodes
+    .map((b) => `${b.key}:${b.label}:${b.durationText || ""}`)
+    .join("|");
 
-  const renderBadgeRow = (suffix: string) => (
-    <div className="flex items-center gap-1.5 pr-3 shrink-0">
+  // Close popover automatically when combat has no active turn or event
+  useEffect(() => {
+    if (hasLoaded && !activeEvent && (activeIndex === -1 || sortedItems.length === 0)) {
+      OBR.popover.close(getPluginId("turn-toast")).catch(() => {});
+    }
+  }, [hasLoaded, activeEvent, activeIndex, sortedItems.length]);
+
+  // Measure actual chip width and enable marquee whenever badges overflow
+  useEffect(() => {
+    if (activeEvent || !currentItem || badgeNodes.length === 0) {
+      setShouldMarquee(false);
+      return;
+    }
+
+    const checkOverflow = () => {
+      const container = statusContainerRef.current;
+      const content = statusContentRef.current;
+      if (!container || !content) {
+        setShouldMarquee(false);
+        return;
+      }
+      setShouldMarquee(content.scrollWidth - 8 > container.clientWidth);
+    };
+
+    const frame = window.requestAnimationFrame(checkOverflow);
+    window.addEventListener("resize", checkOverflow);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", checkOverflow);
+    };
+  }, [badgeSignature, activeEvent?.id, currentItem?.id, role, nextOne?.id, nextTwo?.id]);
+
+  const handleInspect = (tokenId: string) => {
+    playClickSound();
+    openCenteredSubModal(
+      UNIT_INSPECT_MODAL_ID,
+      `inspect=true&id=${encodeURIComponent(tokenId)}`,
+      460,
+      620
+    );
+  };
+
+  const handleQuickStep = async (next: boolean) => {
+    if (role !== "GM" || isStepping) return;
+    playClickSound();
+    setIsStepping(true);
+    try {
+      await stepCombatTurnFromScene(next);
+    } finally {
+      setIsStepping(false);
+    }
+  };
+
+  const renderDmStepControls = () =>
+    role === "GM" ? (
+      <div className="flex items-center gap-0.5 pl-2 border-l border-white/10 shrink-0">
+        <button
+          type="button"
+          disabled={isStepping}
+          onClick={() => handleQuickStep(false)}
+          title="上一位"
+          className="w-6 h-6 rounded-lg flex items-center justify-center text-white/65 hover:text-white hover:bg-white/10 transition-colors outline-none"
+        >
+          <SkipPreviousRoundedIcon sx={{ fontSize: 17 }} />
+        </button>
+        <button
+          type="button"
+          disabled={isStepping}
+          onClick={() => handleQuickStep(true)}
+          title="下一位"
+          className="w-6 h-6 rounded-lg flex items-center justify-center text-[#bb99ff] hover:text-[#0f172a] hover:bg-[#bb99ff] transition-colors outline-none"
+        >
+          <SkipNextRoundedIcon sx={{ fontSize: 17 }} />
+        </button>
+      </div>
+    ) : null;
+
+  // Dedicated amber alert banner for active lair or timed combat events
+  if (activeEvent) {
+    return (
+      <div className="relative flex h-full w-full items-center justify-between gap-2.5 overflow-hidden rounded-xl border border-amber-400/60 bg-gradient-to-r from-[#3a2812] via-[#2b2236] to-[#1e2235] px-4 py-2 text-white shadow-2xl">
+        <div className="flex items-center gap-3 min-w-0 flex-1">
+          <div className="w-10 h-10 rounded-full bg-amber-500/25 border border-amber-400/60 flex items-center justify-center text-amber-300 shrink-0 shadow-md">
+            <BoltRoundedIcon />
+          </div>
+          <div className="flex flex-col min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-black text-amber-300 tracking-wide">巢穴與環境觸發</span>
+              <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-black/35 text-amber-200">
+                順位 {activeEvent.count}
+              </span>
+            </div>
+            <span className="truncate text-base font-black text-amber-100">{activeEvent.name}</span>
+          </div>
+        </div>
+
+        <span className="px-2.5 py-1 rounded-lg bg-black/35 border border-amber-400/30 text-xs font-mono font-bold text-amber-200 shrink-0">
+          {activeEvent.duration < 0 ? "每輪" : `剩 ${activeEvent.duration} 輪`}
+        </span>
+
+        {renderDmStepControls()}
+
+        <button
+          type="button"
+          onClick={() => OBR.popover.close(getPluginId("turn-toast"))}
+          className="w-6 h-6 rounded-lg flex items-center justify-center text-white/50 hover:text-white hover:bg-white/10 transition-colors outline-none shrink-0"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
+      </div>
+    );
+  }
+
+  if (!currentItem) return null;
+
+  const myBoundTokenId = getBoundTokenId();
+  const isMyTurn = Boolean(myBoundTokenId && myBoundTokenId === currentItem.id);
+  const isMeOnDeck = Boolean(myBoundTokenId && nextOne && myBoundTokenId === nextOne.id);
+
+  const renderBadgeRow = (suffix: string, attachMeasureRef = false) => (
+    <div
+      ref={attachMeasureRef ? statusContentRef : undefined}
+      className="flex items-center gap-1.5 pr-3 shrink-0"
+    >
       {badgeNodes.map((b) => {
         const style = STATUS_TONE_STYLES[b.tone];
         return (
@@ -306,6 +350,7 @@ export function TurnToast() {
 
           {badgeNodes.length > 0 && (
             <div
+              ref={statusContainerRef}
               className="w-full overflow-hidden"
               style={{
                 WebkitMaskImage: shouldMarquee
@@ -315,18 +360,18 @@ export function TurnToast() {
             >
               {shouldMarquee ? (
                 <div className="toast-marquee-track">
-                  {renderBadgeRow("a")}
-                  {renderBadgeRow("b")}
+                  {renderBadgeRow("a", true)}
+                  {renderBadgeRow("b", false)}
                 </div>
               ) : (
-                renderBadgeRow("single")
+                renderBadgeRow("single", true)
               )}
             </div>
           )}
         </div>
       </button>
 
-      {/* Next two upcoming actors with on-deck player highlight */}
+      {/* Next two upcoming actors */}
       {(nextOne || nextTwo) && (
         <div className="flex items-center gap-1.5 pl-2.5 border-l border-white/10 shrink-0">
           {nextOne && (

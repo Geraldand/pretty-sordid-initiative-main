@@ -75,6 +75,7 @@ import {
   RoomCollabState,
   parseCollabState,
   saveCollabState,
+  advanceCollabClock,
   openCenteredSubModal,
 } from "../helpers/roomCollabStore";
 import {
@@ -132,7 +133,8 @@ export function InitiativeTracker({
   const [displayRound, setDisplayRound] = useState(true);
   const [disableNotifications, setDisableNotifications] = useState(false);
 
-  const [listView, setListView] = useState<"combat" | "daily">("combat");
+  const [listView, setListView] = useState<"combat" | "daily">("daily");
+  
   const [initiativeItems, setInitiativeItems] = useState<InitiativeItem[]>([]);
   const [dailyItems, setDailyItems] = useState<InitiativeItem[]>([]);
   const [sheetMap, setSheetMap] = useState<Record<string, CharacterSheetSnapshot>>({});
@@ -162,6 +164,9 @@ export function InitiativeTracker({
   const tipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const itemsDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const initializedViewRef = useRef<boolean>(false);
+  const prevCombatCountRef = useRef<number>(0);
+  const prevHasActiveTurnRef = useRef<boolean>(false);
 
   useEffect(() => {
     const handleSceneMetadataChange = (sceneMetadata: Metadata) => {
@@ -274,6 +279,26 @@ export function InitiativeTracker({
       setInitiativeItems(combatList);
       setDailyItems(ongoingDailyList);
       setSheetMap(nextSheets);
+      setInitiativeItems(combatList);
+      setDailyItems(ongoingDailyList);
+      setSheetMap(nextSheets);
+
+      const hasActiveTurn = Boolean(currentActiveItem);
+      if (!initializedViewRef.current) {
+        initializedViewRef.current = true;
+        setListView(combatList.length > 0 && hasActiveTurn ? "combat" : "daily");
+      } else {
+        if (
+          (prevCombatCountRef.current === 0 && combatList.length > 0) ||
+          (!prevHasActiveTurnRef.current && hasActiveTurn)
+        ) {
+          setListView("combat");
+        } else if (prevCombatCountRef.current > 0 && combatList.length === 0) {
+          setListView("daily");
+        }
+      }
+      prevCombatCountRef.current = combatList.length;
+      prevHasActiveTurnRef.current = hasActiveTurn;
     };
 
     OBR.scene.items.getItems().then(processItems);
@@ -439,19 +464,19 @@ export function InitiativeTracker({
     });
 
     if (combatMinutes > 0) {
-      const nextTimers = collabState.timers.map((t) => ({
-        ...t,
-        remainingMin: Math.max(0, t.remainingMin - combatMinutes),
-      }));
-      const nextCollab: RoomCollabState = {
-        ...collabState,
-        elapsedMinutes: collabState.elapsedMinutes + combatMinutes,
-        timers: nextTimers,
-      };
-      setCollabState(nextCollab);
-      await saveCollabState(nextCollab);
+      const { nextState } = advanceCollabClock(collabState, combatMinutes);
+      setCollabState(nextState);
+      await saveCollabState(nextState);
       await advanceTimeOnAllTokenStatuses(combatMinutes);
     }
+
+    await saveCombatEvents([]);
+    updateRoundCount(1, setRoundCount);
+    removeLabel();
+    setUndoStack([]);
+    setListView("daily");
+    setConfirmClear(false);
+    setMenuAnchorEl(null);
 
     await saveCombatEvents([]);
     updateRoundCount(1, setRoundCount);

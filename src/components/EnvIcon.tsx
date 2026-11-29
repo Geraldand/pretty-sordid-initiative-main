@@ -16,6 +16,12 @@ import DoNotDisturbAltRoundedIcon from "@mui/icons-material/DoNotDisturbAltRound
 import AutoFixHighRoundedIcon from "@mui/icons-material/AutoFixHighRounded";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import NightsStayRoundedIcon from "@mui/icons-material/NightsStayRounded";
+import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded";
+import OpacityRoundedIcon from "@mui/icons-material/OpacityRounded";
+import WavesRoundedIcon from "@mui/icons-material/WavesRounded";
+import LocalFireDepartmentRoundedIcon from "@mui/icons-material/LocalFireDepartmentRounded";
+import BugReportRoundedIcon from "@mui/icons-material/BugReportRounded";
+import HourglassEmptyRoundedIcon from "@mui/icons-material/HourglassEmptyRounded";
 
 export function EnvIcon({ iconKey, size = 16 }: { iconKey?: string; size?: number }) {
   const sx = { fontSize: size };
@@ -30,8 +36,14 @@ export function EnvIcon({ iconKey, size = 16 }: { iconKey?: string; size?: numbe
       return <VisibilityOffRoundedIcon sx={sx} />;
     case "ice":
       return <AcUnitRoundedIcon sx={sx} />;
+    case "thinice":
+      return <WarningAmberRoundedIcon sx={sx} />;
     case "water":
       return <WaterRoundedIcon sx={sx} />;
+    case "frigid":
+      return <OpacityRoundedIcon sx={sx} />;
+    case "deepwater":
+      return <WavesRoundedIcon sx={sx} />;
     case "squeeze":
       return <CompressRoundedIcon sx={sx} />;
     case "altitude":
@@ -46,6 +58,12 @@ export function EnvIcon({ iconKey, size = 16 }: { iconKey?: string; size?: numbe
       return <WhatshotRoundedIcon sx={sx} />;
     case "poison":
       return <ScienceRoundedIcon sx={sx} />;
+    case "inferno":
+      return <LocalFireDepartmentRoundedIcon sx={sx} />;
+    case "web":
+      return <BugReportRoundedIcon sx={sx} />;
+    case "quicksand":
+      return <HourglassEmptyRoundedIcon sx={sx} />;
     case "antimagic":
       return <DoNotDisturbAltRoundedIcon sx={sx} />;
     case "wild":

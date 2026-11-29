@@ -76,6 +76,10 @@ export function playSwitchSound(): void {
   playOneShot("switch.mp3", 0.38);
 }
 
+export function playHealingSound(): void {
+  playOneShot("healing.mp3", 0.42);
+}
+
 export function playTurnSound(): void {
   if (getSoundMuted()) return;
   const master = getSoundVolume();

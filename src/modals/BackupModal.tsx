@@ -16,12 +16,19 @@ import UploadRoundedIcon from "@mui/icons-material/UploadRounded";
 import BackupRoundedIcon from "@mui/icons-material/BackupRounded";
 import TheatersRoundedIcon from "@mui/icons-material/TheatersRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
+import MapRoundedIcon from "@mui/icons-material/MapRounded";
 import { getPluginId } from "../helpers/getPluginId";
 import { CustomStatusDef } from "../helpers/statusConfig";
 import {
   SlideshowChapter,
+  MapCutsceneScript,
+  MapDirectorPreset,
   loadChaptersFromIDB,
   saveChaptersToIDB,
+  loadMapScriptsFromIDB,
+  saveMapScriptsToIDB,
+  loadCustomMapPresetsFromIDB,
+  saveCustomMapPresetsToIDB,
   sendSlideshowBroadcast,
 } from "../helpers/slideshowStore";
 import { playClickSound } from "../helpers/sound";
@@ -34,6 +41,8 @@ interface ProjectBackupPayload {
   exportedAt: string;
   customStatuses?: CustomStatusDef[];
   slideshowChapters?: SlideshowChapter[];
+  mapCutsceneScripts?: MapCutsceneScript[];
+  customMapPresets?: MapDirectorPreset[];
 }
 
 export function BackupModal() {
@@ -42,8 +51,12 @@ export function BackupModal() {
 
   const [customStatuses, setCustomStatuses] = useState<CustomStatusDef[]>([]);
   const [chapters, setChapters] = useState<SlideshowChapter[]>([]);
+  const [mapScripts, setMapScripts] = useState<MapCutsceneScript[]>([]);
+  const [mapPresets, setMapPresets] = useState<MapDirectorPreset[]>([]);
+
   const [includeStatuses, setIncludeStatuses] = useState(true);
   const [includeSlides, setIncludeSlides] = useState(true);
+  const [includeMapTheater, setIncludeMapTheater] = useState(true);
   const [restoreMode, setRestoreMode] = useState<"merge" | "overwrite">("merge");
   const [notice, setNotice] = useState<{ text: string; tone: "ok" | "err" } | null>(null);
 
@@ -55,13 +68,17 @@ export function BackupModal() {
   };
 
   const refreshData = async () => {
-    const [roomMeta, loadedChapters] = await Promise.all([
+    const [roomMeta, loadedChapters, loadedScripts, loadedPresets] = await Promise.all([
       OBR.room.getMetadata(),
       loadChaptersFromIDB(true),
+      loadMapScriptsFromIDB(),
+      loadCustomMapPresetsFromIDB(),
     ]);
     const custom = roomMeta[CUSTOM_STATUSES_KEY] as CustomStatusDef[] | undefined;
     setCustomStatuses(Array.isArray(custom) ? custom : []);
     setChapters(loadedChapters);
+    setMapScripts(loadedScripts);
+    setMapPresets(loadedPresets);
   };
 
   useEffect(() => {
@@ -69,23 +86,35 @@ export function BackupModal() {
   }, []);
 
   const totalSlides = chapters.reduce((acc, ch) => acc + (ch.slides?.length || 0), 0);
-  const estimatedKB = (
-    new Blob([JSON.stringify({ customStatuses, chapters })]).size / 1024
+  const totalBeats = mapScripts.reduce((acc, sc) => acc + (sc.beats?.length || 0), 0);
+  const statusKB = (new Blob([JSON.stringify(customStatuses)]).size / 1024).toFixed(1);
+  const slidesKB = (new Blob([JSON.stringify(chapters)]).size / 1024).toFixed(1);
+  const mapKB = (
+    new Blob([JSON.stringify({ mapScripts, mapPresets })]).size / 1024
+  ).toFixed(1);
+  const totalKB = (
+    (includeStatuses ? Number(statusKB) : 0) +
+    (includeSlides ? Number(slidesKB) : 0) +
+    (includeMapTheater ? Number(mapKB) : 0)
   ).toFixed(1);
 
   const handleExport = () => {
-    if (!includeStatuses && !includeSlides) {
+    if (!includeStatuses && !includeSlides && !includeMapTheater) {
       showNotice("請至少勾選一項匯出內容", "err");
       return;
     }
     playClickSound();
 
     const payload: ProjectBackupPayload = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       exportedAt: new Date().toISOString(),
     };
     if (includeStatuses) payload.customStatuses = customStatuses;
     if (includeSlides) payload.slideshowChapters = chapters;
+    if (includeMapTheater) {
+      payload.mapCutsceneScripts = mapScripts;
+      payload.customMapPresets = mapPresets;
+    }
 
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -109,20 +138,25 @@ export function BackupModal() {
         const raw = JSON.parse(ev.target?.result as string);
         let incomingStatuses: CustomStatusDef[] | null = null;
         let incomingChapters: SlideshowChapter[] | null = null;
+        let incomingScripts: MapCutsceneScript[] | null = null;
+        let incomingPresets: MapDirectorPreset[] | null = null;
 
         if (Array.isArray(raw)) {
-          // Support importing legacy standalone custom status or chapter arrays
           if (raw.length > 0 && Array.isArray(raw[0]?.slides)) {
             incomingChapters = raw as SlideshowChapter[];
+          } else if (raw.length > 0 && Array.isArray(raw[0]?.beats)) {
+            incomingScripts = raw as MapCutsceneScript[];
           } else {
             incomingStatuses = raw as CustomStatusDef[];
           }
         } else if (raw && typeof raw === "object") {
           if (Array.isArray(raw.customStatuses)) incomingStatuses = raw.customStatuses;
           if (Array.isArray(raw.slideshowChapters)) incomingChapters = raw.slideshowChapters;
+          if (Array.isArray(raw.mapCutsceneScripts)) incomingScripts = raw.mapCutsceneScripts;
+          if (Array.isArray(raw.customMapPresets)) incomingPresets = raw.customMapPresets;
         }
 
-        if (!incomingStatuses && !incomingChapters) {
+        if (!incomingStatuses && !incomingChapters && !incomingScripts && !incomingPresets) {
           showNotice("無法辨識的備份檔格式", "err");
           return;
         }
@@ -170,6 +204,40 @@ export function BackupModal() {
             chapters: publicOnly,
           });
           results.push(`${nextChapters.length} 個幻燈片章節`);
+        }
+
+        if (includeMapTheater && (incomingScripts || incomingPresets)) {
+          if (incomingScripts) {
+            let nextScripts: MapCutsceneScript[];
+            if (restoreMode === "overwrite") {
+              nextScripts = incomingScripts;
+            } else {
+              const byId = new Map(mapScripts.map((s) => [s.id, s]));
+              for (const sc of incomingScripts) {
+                if (sc && sc.id && Array.isArray(sc.beats)) byId.set(sc.id, sc);
+              }
+              nextScripts = Array.from(byId.values());
+            }
+            await saveMapScriptsToIDB(nextScripts);
+            setMapScripts(nextScripts);
+            results.push(`${nextScripts.length} 份地圖過場劇本`);
+          }
+
+          if (incomingPresets) {
+            let nextPresets: MapDirectorPreset[];
+            if (restoreMode === "overwrite") {
+              nextPresets = incomingPresets;
+            } else {
+              const byId = new Map(mapPresets.map((p) => [p.id, p]));
+              for (const pr of incomingPresets) {
+                if (pr && pr.id && pr.label) byId.set(pr.id, pr);
+              }
+              nextPresets = Array.from(byId.values());
+            }
+            await saveCustomMapPresetsToIDB(nextPresets);
+            setMapPresets(nextPresets);
+            results.push(`${nextPresets.length} 套過場收藏情境`);
+          }
         }
 
         if (results.length > 0) {
@@ -233,7 +301,7 @@ export function BackupModal() {
 
       {/* Body */}
       <Box sx={{ flex: 1, overflowY: "auto", p: 2.5 }}>
-        <Stack spacing={2}>
+        <Stack spacing={1.75}>
           {notice && (
             <Box
               sx={{
@@ -257,11 +325,10 @@ export function BackupModal() {
               <Typography sx={{ fontSize: 13, fontWeight: 900 }}>選擇備份與還原項目</Typography>
               <Chip
                 size="small"
-                label={`總計約 ${estimatedKB} kB`}
+                label={`匯出檔約 ${totalKB} kB`}
                 sx={{ height: 22, fontSize: 10, fontFamily: "monospace", fontWeight: "bold" }}
               />
             </Stack>
-
             <Stack spacing={1}>
               <Box
                 onClick={() => {
@@ -272,7 +339,7 @@ export function BackupModal() {
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  p: 1.25,
+                  p: 1.2,
                   borderRadius: 2.5,
                   cursor: "pointer",
                   border: `1px solid ${includeStatuses ? "#bb99ff" : borderCol}`,
@@ -289,7 +356,7 @@ export function BackupModal() {
                   <Box>
                     <Typography sx={{ fontSize: 13, fontWeight: "bold" }}>自訂戰場狀態庫</Typography>
                     <Typography sx={{ fontSize: 11, color: textMuted }}>
-                      儲存於目前房間，共 {customStatuses.length} 項自訂狀態
+                      儲存於房間，共 {customStatuses.length} 項，占用 {statusKB} kB / 16 kB 上限
                     </Typography>
                   </Box>
                 </Stack>
@@ -304,7 +371,7 @@ export function BackupModal() {
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  p: 1.25,
+                  p: 1.2,
                   borderRadius: 2.5,
                   cursor: "pointer",
                   border: `1px solid ${includeSlides ? "#38bdf8" : borderCol}`,
@@ -321,7 +388,39 @@ export function BackupModal() {
                   <Box>
                     <Typography sx={{ fontSize: 13, fontWeight: "bold" }}>跨房間劇情幻燈片劇本庫</Typography>
                     <Typography sx={{ fontSize: 11, color: textMuted }}>
-                      儲存於 IndexedDB 大容量本機庫，共 {chapters.length} 章、{totalSlides} 頁分鏡
+                      儲存於本機 IndexedDB，共 {chapters.length} 章、{totalSlides} 頁，約 {slidesKB} kB，不佔房間容量
+                    </Typography>
+                  </Box>
+                </Stack>
+              </Box>
+
+              <Box
+                onClick={() => {
+                  playClickSound();
+                  setIncludeMapTheater((p) => !p);
+                }}
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  p: 1.2,
+                  borderRadius: 2.5,
+                  cursor: "pointer",
+                  border: `1px solid ${includeMapTheater ? "#34d399" : borderCol}`,
+                  bgcolor: includeMapTheater ? "rgba(52,211,153,0.12)" : "transparent",
+                }}
+              >
+                <Stack direction="row" alignItems="center" spacing={1}>
+                  <Checkbox
+                    size="small"
+                    checked={includeMapTheater}
+                    sx={{ p: 0.25, "&.Mui-checked": { color: "#34d399" } }}
+                  />
+                  <MapRoundedIcon sx={{ fontSize: 18, color: "#34d399" }} />
+                  <Box>
+                    <Typography sx={{ fontSize: 13, fontWeight: "bold" }}>地圖過場劇本與個人情境收藏</Typography>
+                    <Typography sx={{ fontSize: 11, color: textMuted }}>
+                      儲存於本機 IndexedDB，共 {mapScripts.length} 份劇本、{totalBeats} 拍、{mapPresets.length} 套情境，約 {mapKB} kB，不佔房間容量
                     </Typography>
                   </Box>
                 </Stack>
