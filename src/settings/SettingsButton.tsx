@@ -28,7 +28,7 @@ export async function openStatusWorkshopModal(tokenId?: string): Promise<void> {
 
 export default function SettingsButton() {
   return (
-    <Tooltip title="戰場狀態工坊">
+    <Tooltip title="狀態工坊">
       <IconButton
         size="small"
         onClick={() => openStatusWorkshopModal()}

@@ -279,9 +279,6 @@ export function InitiativeTracker({
       setInitiativeItems(combatList);
       setDailyItems(ongoingDailyList);
       setSheetMap(nextSheets);
-      setInitiativeItems(combatList);
-      setDailyItems(ongoingDailyList);
-      setSheetMap(nextSheets);
 
       const hasActiveTurn = Boolean(currentActiveItem);
       if (!initializedViewRef.current) {
@@ -470,13 +467,6 @@ export function InitiativeTracker({
       await advanceTimeOnAllTokenStatuses(combatMinutes);
     }
 
-    await saveCombatEvents([]);
-    updateRoundCount(1, setRoundCount);
-    removeLabel();
-    setUndoStack([]);
-    setListView("daily");
-    setConfirmClear(false);
-    setMenuAnchorEl(null);
 
     await saveCombatEvents([]);
     updateRoundCount(1, setRoundCount);
@@ -693,7 +683,7 @@ export function InitiativeTracker({
       >
         <Chip
           size="small"
-          label={showingDaily ? "日常小隊" : "戰鬥"}
+          label={showingDaily ? "日常" : "戰鬥"}
           onClick={() => {
             playClickSound();
             setListView((p) => (p === "combat" ? "daily" : "combat"));
@@ -1103,7 +1093,7 @@ export function InitiativeTracker({
             )
           ) : unifiedEntries.length === 0 ? (
             <Typography sx={{ textAlign: "center", fontSize: 12, color: "rgba(255,255,255,0.4)", py: 6 }}>
-              框選地圖棋子點選上方骰子即刻開戰
+              框選地圖棋子點選上方骰子即刻進入先攻
             </Typography>
           ) : (
             <List disablePadding>

@@ -1,4 +1,3 @@
-import React from "react";
 import { StatusTone } from "./InitiativeItem";
 import { STATUS_TONE_STYLES } from "../helpers/statusConfig";
 

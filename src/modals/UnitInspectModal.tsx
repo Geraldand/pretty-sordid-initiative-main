@@ -780,7 +780,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
                 "&:hover": { bgcolor: "#c9adff", color: "#0f172a" },
               }}
             >
-              進階批次與專注工坊
+              狀態工坊
             </Button>
           </Stack>
         </Box>

@@ -14,6 +14,7 @@ import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
 import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
 import OBR, { Item, isImage } from "@owlbear-rodeo/sdk";
 import { getPluginId } from "../helpers/getPluginId";
 import "../tailwind.css";
@@ -82,7 +83,294 @@ function compressStatusIcon(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+interface CasterMenuItem {
+  id: string;
+  name: string;
+  avatarUrl?: string;
+  concSpell?: string;
+}
 
+interface CasterMenuGroup {
+  key: string;
+  label: string;
+  color: string;
+  order: number;
+  items: CasterMenuItem[];
+}
+
+function resolveSheetCategoryGroup(
+  snap?: CharacterSheetSnapshot
+): Omit<CasterMenuGroup, "items"> {
+  if (!snap || !snap.hasSheet) {
+    return { key: "uncategorized", label: "未分類單位", color: "#94a3b8", order: 6 };
+  }
+  const raw = (snap.sheetCategory || "").trim();
+  const lower = raw.toLowerCase();
+
+  if (
+    lower === "player" ||
+    lower === "pc" ||
+    lower === "party" ||
+    raw.includes("玩家") ||
+    raw.includes("主角") ||
+    raw.includes("小隊")
+  ) {
+    return { key: "player", label: "玩家角色", color: "#34d399", order: 1 };
+  }
+  if (
+    lower === "ally" ||
+    lower === "companion" ||
+    raw.includes("盟友") ||
+    raw.includes("隊友") ||
+    raw.includes("夥伴")
+  ) {
+    return { key: "ally", label: "盟友單位", color: "#38bdf8", order: 2 };
+  }
+  if (
+    lower === "enemy" ||
+    lower === "monster" ||
+    lower === "boss" ||
+    lower === "foe" ||
+    lower === "hostile" ||
+    raw.includes("敵") ||
+    raw.includes("怪") ||
+    raw.includes("首領") ||
+    raw.includes("反派")
+  ) {
+    return { key: "enemy", label: "敵方單位", color: "#fb7185", order: 3 };
+  }
+  if (
+    lower === "npc" ||
+    lower === "neutral" ||
+    raw.includes("中立") ||
+    raw.includes("居民")
+  ) {
+    return { key: "npc", label: "中立與 NPC", color: "#fbbf24", order: 4 };
+  }
+  if (!raw || lower === "uncategorized" || raw === "未分類") {
+    return { key: "uncategorized", label: "未分類單位", color: "#94a3b8", order: 6 };
+  }
+  return { key: `custom:${raw}`, label: raw, color: "#bb99ff", order: 5 };
+}
+
+// Custom dark frosted dropdown menu grouped by character sheet category
+function FrostedCasterMenu({
+  value,
+  groups,
+  onChange,
+}: {
+  value: string;
+  groups: CasterMenuGroup[];
+  onChange: (nextId: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDocDown);
+    return () => window.removeEventListener("mousedown", onDocDown);
+  }, [open]);
+
+  const selectedEntry = useMemo(() => {
+    for (const grp of groups) {
+      const hit = grp.items.find((it) => it.id === value);
+      if (hit) return { item: hit, color: grp.color };
+    }
+    return null;
+  }, [groups, value]);
+
+  return (
+    <Box ref={wrapRef} sx={{ position: "relative", flex: 1, minWidth: 0 }}>
+      <Button
+        fullWidth
+        size="small"
+        onClick={() => {
+          playClickSound();
+          setOpen((p) => !p);
+        }}
+        endIcon={
+          <KeyboardArrowDownRoundedIcon
+            sx={{
+              fontSize: 16,
+              color: "rgba(255,255,255,0.7)",
+              transform: open ? "rotate(180deg)" : "none",
+              transition: "transform 0.16s",
+            }}
+          />
+        }
+        sx={{
+          justifyContent: "space-between",
+          px: 1.25,
+          py: 0.45,
+          borderRadius: 99,
+          textTransform: "none",
+          bgcolor: "rgba(0,0,0,0.36)",
+          border: `1px solid ${open ? "#34d399" : "rgba(255,255,255,0.14)"}`,
+          color: "#f8fafc",
+          "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+        }}
+      >
+        <Stack direction="row" alignItems="center" spacing={0.75} sx={{ minWidth: 0 }}>
+          {selectedEntry?.item.avatarUrl && (
+            <Avatar src={selectedEntry.item.avatarUrl} sx={{ width: 18, height: 18, flexShrink: 0 }} />
+          )}
+          <Typography
+            sx={{
+              fontSize: 11.5,
+              fontWeight: 800,
+              color: selectedEntry ? "#f8fafc" : "rgba(255,255,255,0.8)",
+            }}
+            noWrap
+          >
+            {selectedEntry ? selectedEntry.item.name : "不綁定，獨立計算時效"}
+          </Typography>
+          {selectedEntry?.item.concSpell && (
+            <Chip
+              size="small"
+              label={`專注：${selectedEntry.item.concSpell}`}
+              sx={{
+                height: 18,
+                fontSize: 9.5,
+                fontWeight: "bold",
+                bgcolor: "rgba(52,211,153,0.2)",
+                color: "#6ee7b7",
+                maxWidth: 130,
+              }}
+            />
+          )}
+        </Stack>
+      </Button>
+
+      {open && (
+        <Box
+          sx={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: "calc(100% + 6px)",
+            zIndex: 130,
+            p: 0.65,
+            borderRadius: 2.5,
+            bgcolor: "rgba(22,26,42,0.97)",
+            backdropFilter: "blur(14px)",
+            border: "1px solid rgba(255,255,255,0.14)",
+            boxShadow: "0 16px 38px rgba(0,0,0,0.72)",
+            maxHeight: 270,
+            overflowY: "auto",
+          }}
+        >
+          <Stack spacing={0.55}>
+            <Box
+              onClick={() => {
+                playClickSound();
+                onChange("");
+                setOpen(false);
+              }}
+              sx={{
+                px: 1.15,
+                py: 0.65,
+                borderRadius: 1.75,
+                cursor: "pointer",
+                bgcolor: !value ? "rgba(52,211,153,0.2)" : "transparent",
+                border: !value ? "1px solid rgba(52,211,153,0.55)" : "1px solid transparent",
+                "&:hover": { bgcolor: !value ? "rgba(52,211,153,0.28)" : "rgba(255,255,255,0.08)" },
+              }}
+            >
+              <Typography
+                sx={{
+                  fontSize: 11.5,
+                  fontWeight: !value ? 900 : 600,
+                  color: !value ? "#6ee7b7" : "#e2e8f0",
+                }}
+              >
+                不綁定，獨立計算時效
+              </Typography>
+            </Box>
+
+            {groups.map((grp) => (
+              <Box key={grp.key}>
+                <Stack direction="row" alignItems="center" spacing={0.6} sx={{ px: 0.9, pt: 0.45, pb: 0.3 }}>
+                  <Box sx={{ width: 6, height: 6, borderRadius: "50%", bgcolor: grp.color, flexShrink: 0 }} />
+                  <Typography sx={{ fontSize: 10, fontWeight: 900, color: grp.color, letterSpacing: 0.4 }}>
+                    {grp.label}
+                  </Typography>
+                  <Typography sx={{ fontSize: 9.5, color: "rgba(255,255,255,0.4)", fontFamily: "monospace" }}>
+                    {grp.items.length}
+                  </Typography>
+                </Stack>
+
+                <Stack spacing={0.25}>
+                  {grp.items.map((item) => {
+                    const selected = item.id === value;
+                    return (
+                      <Box
+                        key={item.id}
+                        onClick={() => {
+                          playClickSound();
+                          onChange(item.id);
+                          setOpen(false);
+                        }}
+                        sx={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 0.85,
+                          px: 1.05,
+                          py: 0.58,
+                          borderRadius: 1.75,
+                          cursor: "pointer",
+                          bgcolor: selected ? `${grp.color}26` : "transparent",
+                          border: selected ? `1px solid ${grp.color}66` : "1px solid transparent",
+                          "&:hover": { bgcolor: selected ? `${grp.color}34` : "rgba(255,255,255,0.08)" },
+                        }}
+                      >
+                        <Stack direction="row" alignItems="center" spacing={0.8} sx={{ minWidth: 0 }}>
+                          <Avatar src={item.avatarUrl} sx={{ width: 20, height: 20, flexShrink: 0 }} />
+                          <Typography
+                            sx={{
+                              fontSize: 11.5,
+                              fontWeight: selected ? 900 : 600,
+                              color: selected ? grp.color : "#f8fafc",
+                            }}
+                            noWrap
+                          >
+                            {item.name}
+                          </Typography>
+                        </Stack>
+
+                        {item.concSpell && (
+                          <Chip
+                            size="small"
+                            label={`專注：${item.concSpell}`}
+                            sx={{
+                              height: 18,
+                              fontSize: 9.5,
+                              fontWeight: "bold",
+                              flexShrink: 0,
+                              bgcolor: "rgba(52,211,153,0.18)",
+                              color: "#6ee7b7",
+                              border: "1px solid rgba(52,211,153,0.35)",
+                            }}
+                          />
+                        )}
+                      </Box>
+                    );
+                  })}
+                </Stack>
+              </Box>
+            ))}
+          </Stack>
+        </Box>
+      )}
+    </Box>
+  );
+}
 export default function Settings(): JSX.Element {
   const [sceneTokens, setSceneTokens] = useState<Item[]>([]);
   const [initiativeOrder, setInitiativeOrder] = useState<Record<string, string>>({});
@@ -227,7 +515,32 @@ export default function Settings(): JSX.Element {
     }
     return result;
   }, [sceneTokens]);
+const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
+    const map = new Map<string, CasterMenuGroup>();
+    for (const t of sceneTokens) {
+      const snap = sheetMap[t.id];
+      const meta = resolveSheetCategoryGroup(snap);
+      if (!map.has(meta.key)) {
+        map.set(meta.key, { ...meta, items: [] });
+      }
+      map.get(meta.key)!.items.push({
+        id: t.id,
+        name: displayNameMap[t.id] || "未命名",
+        avatarUrl: (t as any).image?.url,
+        concSpell: snap?.concentratingSpell?.name,
+      });
+    }
 
+    const groups = Array.from(map.values()).sort((a, b) => a.order - b.order);
+    for (const grp of groups) {
+      grp.items.sort((a, b) => {
+        if (a.concSpell && !b.concSpell) return -1;
+        if (!a.concSpell && b.concSpell) return 1;
+        return a.name.localeCompare(b.name, "zh-Hant");
+      });
+    }
+    return groups;
+  }, [sceneTokens, sheetMap, displayNameMap]);
   const syncFromMapSelection = async (silent = false) => {
     const sel = await OBR.player.getSelection();
     if (!sel || sel.length === 0) {
@@ -619,7 +932,7 @@ export default function Settings(): JSX.Element {
         }}
       >
         <Stack direction="row" alignItems="center" spacing={1.25}>
-          <Typography sx={{ fontSize: 15, fontWeight: 900 }}>戰場狀態工坊</Typography>
+          <Typography sx={{ fontSize: 15, fontWeight: 900 }}>狀態工坊</Typography>
           <Chip
             size="small"
             label={`已選 ${selectedTokenIds.length}`}
@@ -1144,6 +1457,8 @@ export default function Settings(): JSX.Element {
               alignItems="center"
               spacing={0.75}
               sx={{
+                position: "relative",
+                zIndex: 30,
                 px: 1.25,
                 py: 0.65,
                 borderRadius: 2.5,
@@ -1156,28 +1471,11 @@ export default function Settings(): JSX.Element {
               <Typography sx={{ fontSize: 11, fontWeight: "bold", color: linkedCasterId ? "#6ee7b7" : "rgba(255,255,255,0.65)", flexShrink: 0 }}>
                 綁定專注來源
               </Typography>
-              <select
+              <FrostedCasterMenu
                 value={linkedCasterId}
-                onChange={(e) => {
-                  playClickSound();
-                  setLinkedCasterId(e.target.value);
-                }}
-                className="flex-1 min-w-0 rounded-full bg-black/40 border border-white/15 px-2.5 py-1 text-xs font-bold text-white outline-none"
-              >
-                <option value="" className="bg-[#222639]">
-                  不綁定，獨立計算時效
-                </option>
-                {sceneTokens.map((t) => {
-                  const snap = sheetMap[t.id];
-                  const concName = snap?.concentratingSpell?.name;
-                  return (
-                    <option key={t.id} value={t.id} className="bg-[#222639]">
-                      {displayNameMap[t.id]}
-                      {concName ? `・專注中：${concName}` : ""}
-                    </option>
-                  );
-                })}
-              </select>
+                groups={groupedCasterOptions}
+                onChange={setLinkedCasterId}
+              />
             </Stack>
 
             {/* Category filter chips and quick status search */}
@@ -1318,7 +1616,7 @@ export default function Settings(): JSX.Element {
             >
               <Stack direction="row" alignItems="center" justifyContent="space-between">
                 <Typography sx={{ fontSize: 11, fontWeight: "bold", color: "rgba(255,255,255,0.55)" }}>
-                  作用中狀態即時微調（{activeStatusesOnSelected.length}）
+                  作用中狀態（{activeStatusesOnSelected.length}）
                 </Typography>
                 {activeStatusesOnSelected.length > 0 && (
                   <Button

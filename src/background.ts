@@ -26,7 +26,17 @@ import {
   openAdaptiveTheaterModal,
 } from "./helpers/slideshowStore";
 import { playSwitchSound, playTurnSound, playHealingSound } from "./helpers/sound";
+const ROOM_BOOT_ID_KEY = "pretty-sordid-initiative/room-boot-id";
 
+// Generate a fresh session boot token on every room entry or page reload
+try {
+  sessionStorage.setItem(
+    ROOM_BOOT_ID_KEY,
+    `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
+} catch {
+  // Ignore storage errors
+}
 const TOAST_ID = getPluginId("turn-toast");
 const COMBAT_EVENTS_META_KEY = getPluginId("combatEvents");
 

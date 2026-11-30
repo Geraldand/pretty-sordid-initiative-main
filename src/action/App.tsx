@@ -26,10 +26,12 @@ import {
 } from "../helpers/roomCollabStore";
 import { UNIT_INSPECT_MODAL_ID } from "../modals/UnitInspectModal";
 import { STATUS_WORKSHOP_MODAL_ID } from "../settings/SettingsButton";
-import { playClickSound } from "../helpers/sound";
+import { WelcomeScreen } from "../components/WelcomeScreen";
+import { playClickSound, unlockAllAudio } from "../helpers/sound";
 
 const addIcon = new URL("../assets/add.svg#icon", import.meta.url).toString();
-
+const ROOM_BOOT_ID_KEY = "pretty-sordid-initiative/room-boot-id";
+const WELCOME_ACCEPTED_KEY = "pretty-sordid-initiative/welcome-accepted";
 interface BindableCharacter {
   id: string;
   name: string;
@@ -47,6 +49,9 @@ export function App() {
   const [boundTokenId, setLocalBoundTokenId] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
 
+  const [sessionGate, setSessionGate] = useState<"checking" | "welcome" | "ready">("checking");
+  const [bootToken, setBootToken] = useState<string>("");
+
   const theme = useTheme();
   addThemeToBody(theme.palette.mode);
 
@@ -55,6 +60,28 @@ export function App() {
     return OBR.scene.onReadyChange(setSceneReady);
   }, []);
 
+  // Check room boot token written by background script on room entry or reload
+  useEffect(() => {
+    try {
+      let bootId = sessionStorage.getItem(ROOM_BOOT_ID_KEY);
+      if (!bootId) {
+        bootId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        sessionStorage.setItem(ROOM_BOOT_ID_KEY, bootId);
+      }
+      const token = `${OBR.room.id}:${bootId}`;
+      setBootToken(token);
+      const accepted = sessionStorage.getItem(WELCOME_ACCEPTED_KEY);
+      setSessionGate(accepted === token ? "ready" : "welcome");
+    } catch {
+      setSessionGate("welcome");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (sessionGate === "welcome") {
+      OBR.action.setHeight(435).catch(() => {});
+    }
+  }, [sessionGate]);
   useEffect(() => {
     const handlePlayerChange = (player: Player) => setRole(player.role);
     OBR.player.getRole().then(setRole);
@@ -214,6 +241,26 @@ export function App() {
       });
     });
   }, [role]);
+  const handleStartSession = () => {
+    unlockAllAudio();
+    playClickSound();
+    try {
+      if (bootToken) {
+        sessionStorage.setItem(WELCOME_ACCEPTED_KEY, bootToken);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    setSessionGate("ready");
+  };
+
+  if (sessionGate === "checking") {
+    return <Box sx={{ height: "100vh", bgcolor: theme.palette.background.default }} />;
+  }
+
+  if (sessionGate === "welcome") {
+    return <WelcomeScreen role={role} onStart={handleStartSession} />;
+  }
 
   if (!sceneReady) {
     return <InitiativeHeader subtitle="開啟一個場景以使用指揮中樞" />;
@@ -267,7 +314,7 @@ export function App() {
               },
             }}
           >
-            戰鬥先攻
+            先攻與日常
           </Button>
           <Button
             size="small"
@@ -289,7 +336,7 @@ export function App() {
               },
             }}
           >
-            探索中樞
+            探索與時間
             {hasRestReadyActivity && activeMode !== "exploration" && (
               <span
                 className="status-orb-pulse"

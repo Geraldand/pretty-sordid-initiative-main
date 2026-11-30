@@ -17,9 +17,9 @@ import {
   MapBubbleTheme,
   SlideImpact,
   SlidePortraitEffect,
-  SlideFontStyle,
   SlideTextAnimation,
   SlideTypewriterSpeed,
+  SlideTextSize,
 } from "../helpers/slideshowStore";
 import {
   resolveFontFamily,
@@ -65,6 +65,7 @@ export interface MapCutsceneStageProps {
   cameraCommand: CameraCommand | null;
   cleanPreview: boolean;
   stagingMode: boolean;
+  motionActive?: boolean;
   selectedTokenId: string | null;
   draftCues: Record<string, MapBeatTokenCue>;
   activeGlides: Record<string, ActiveTokenGlide>;
@@ -82,6 +83,7 @@ export interface MapCutsceneStageProps {
   onTokenDoubleClick?: (token: ObrImage) => void;
   onCameraCommit?: (cam: { x: number; y: number; viewWidth: number }, immediate: boolean) => void;
   onCameraStream?: (cam: { x: number; y: number; viewWidth: number }) => void;
+  onPanCancelFollow?: () => void;
   onDraftGhostMove?: (tokenId: string, x: number, y: number) => void;
   onDirectTokenDrag?: (tokenId: string, x: number, y: number, done: boolean) => void;
   onInlinePromptChange?: (next: InlinePromptState | null) => void;
@@ -274,7 +276,23 @@ function resolveTransitionClass(transition?: MapBeatTransition): string | undefi
       return undefined;
   }
 }
-
+const ALL_TRANSITION_CLASSES = [
+  "slide-fade-in",
+  "slide-blackout-in",
+  "slide-whiteout-in",
+  "slide-iris-in",
+  "slide-blur-in",
+  "slide-slash-in",
+  "slide-curtain-in",
+  "slide-push-left",
+  "slide-push-right",
+  "slide-vertical-curtain",
+  "slide-glitch-in",
+  "slide-burn-in",
+  "slide-holy-bloom",
+  "slide-blood-wash",
+  "slide-swirl-in",
+];
 function resolveTokenVisualFilter(effect?: SlidePortraitEffect): string | undefined {
   switch (effect) {
     case "silhouette":
@@ -612,6 +630,7 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
   cameraCommand,
   cleanPreview,
   stagingMode,
+  motionActive = true,
   selectedTokenId,
   draftCues,
   activeGlides,
@@ -629,13 +648,19 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
   onTokenDoubleClick,
   onCameraCommit,
   onCameraStream,
+  onPanCancelFollow,
   onDraftGhostMove,
   onDirectTokenDrag,
   onInlinePromptChange,
   onInlinePromptSubmit,
 }: MapCutsceneStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const transitionWrapRef = useRef<HTMLDivElement | null>(null);
   const stageMotionRef = useRef<HTMLDivElement | null>(null);
+  const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTransitionKeyRef = useRef<number>(transitionKey);
+  const motionActiveRef = useRef<boolean>(motionActive);
+  const smoothDriftRef = useRef({ scale: 1, x: 0, y: 0, rot: 0 });
   const worldLayerRef = useRef<HTMLDivElement | null>(null);
   const spotlightRef = useRef<HTMLDivElement | null>(null);
   const speechBubbleRef = useRef<HTMLDivElement | null>(null);
@@ -734,7 +759,29 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
   useEffect(() => {
     driftStartTimeRef.current = performance.now();
   }, [theaterState.cameraDrift, transitionKey, cameraCommand?.seq]);
+  useEffect(() => {
+    motionActiveRef.current = motionActive;
+    if (motionActive) {
+      driftStartTimeRef.current = performance.now();
+    }
+  }, [motionActive]);
 
+  // Apply beat transition class imperatively so stage DOM and canvas never remount
+  useEffect(() => {
+    if (transitionKey === lastTransitionKeyRef.current) return;
+    lastTransitionKeyRef.current = transitionKey;
+    const cls = resolveTransitionClass(stateRef.current.transition);
+    const el = transitionWrapRef.current;
+    if (!el) return;
+    el.classList.remove(...ALL_TRANSITION_CLASSES);
+    if (!cls) return;
+    void el.offsetWidth;
+    el.classList.add(cls);
+    if (transitionTimerRef.current) clearTimeout(transitionTimerRef.current);
+    transitionTimerRef.current = setTimeout(() => {
+      el.classList.remove(cls);
+    }, 860);
+  }, [transitionKey]);
   // Snap tokens cleanly to real scene coordinates when staging ghosts are cleared
   useEffect(() => {
     if (!resetPositionsKey) return;
@@ -986,7 +1033,9 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
         }
       }
 
-      // 2. Step camera tween and follow-token tracking
+      // 2. Step camera tween and gate follow tracking behind active playback or motion preview
+      const allowMotion = roleRef.current !== "GM" || motionActiveRef.current;
+
       const tw = tweenRef.current;
       if (tw && dragRef.current?.kind !== "pan") {
         const rawU = Math.min(1, Math.max(0, (now - tw.start) / tw.duration));
@@ -999,7 +1048,7 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
         if (rawU >= 1) tweenRef.current = null;
       }
 
-      if (state.followTokenId && dragRef.current?.kind !== "pan") {
+      if (allowMotion && state.followTokenId && dragRef.current?.kind !== "pan") {
         const followItem = itemMap.get(state.followTokenId);
         if (followItem) {
           const livePos = resolveLivePos(followItem);
@@ -1010,28 +1059,28 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
         }
       }
 
-      // 3. Apply 12 camera motions scaled by cameraDriftStrength
+      // 3. Apply 12 camera motions with smooth exponential damping and edit-mode isolation
       const tSec = now / 1000;
       const driftElapsed = Math.max(0, (now - driftStartTimeRef.current) / 1000);
       const drift: MapCameraDrift = state.cameraDrift || "none";
       const strength = Math.max(0.2, Math.min(2, state.cameraDriftStrength ?? 1));
-      let driftScale = 1;
-      let driftX = 0;
-      let driftY = 0;
-      let driftRot = 0;
+      let targetDriftScale = 1;
+      let targetDriftX = 0;
+      let targetDriftY = 0;
+      let targetDriftRot = 0;
 
-      if (dragRef.current?.kind !== "pan" && drift !== "none") {
+      if (allowMotion && dragRef.current?.kind !== "pan" && drift !== "none") {
         if (drift === "breathe") {
-          driftScale = 1 + 0.024 * strength * Math.sin(tSec * 0.9);
+          targetDriftScale = 1 + 0.024 * strength * Math.sin(tSec * 0.9);
         } else if (drift === "handheld") {
-          driftScale = 1.03;
-          driftX = (Math.sin(tSec * 2.1) * 5 + Math.cos(tSec * 3.7) * 3) * strength;
-          driftY = (Math.cos(tSec * 1.9) * 4 + Math.sin(tSec * 3.1) * 2.5) * strength;
-          driftRot = Math.sin(tSec * 1.4) * 0.42 * strength;
+          targetDriftScale = 1.03;
+          targetDriftX = (Math.sin(tSec * 2.1) * 5 + Math.cos(tSec * 3.7) * 3) * strength;
+          targetDriftY = (Math.cos(tSec * 1.9) * 4 + Math.sin(tSec * 3.1) * 2.5) * strength;
+          targetDriftRot = Math.sin(tSec * 1.4) * 0.42 * strength;
         } else if (drift === "sway") {
-          driftScale = 1.05;
-          driftX = Math.sin(tSec * 0.85) * 11 * strength;
-          driftRot = Math.sin(tSec * 0.85) * 1.05 * strength;
+          targetDriftScale = 1.05;
+          targetDriftX = Math.sin(tSec * 0.85) * 11 * strength;
+          targetDriftRot = Math.sin(tSec * 0.85) * 1.05 * strength;
         } else if (drift === "heartbeat") {
           const beatPhase = (tSec * 0.85) % 1;
           const pulse =
@@ -1040,32 +1089,55 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
               : beatPhase > 0.18 && beatPhase < 0.32
               ? Math.sin(((beatPhase - 0.18) / 0.14) * Math.PI) * 0.055
               : 0;
-          driftScale = 1.01 + pulse * strength;
+          targetDriftScale = 1.01 + pulse * strength;
         } else if (drift === "pushIn") {
-          driftScale = 1 + Math.min(0.36, driftElapsed * 0.022 * strength);
+          targetDriftScale = 1 + Math.min(0.36, driftElapsed * 0.022 * strength);
         } else if (drift === "pullOut") {
-          driftScale = Math.max(0.82, 1.24 - Math.min(0.36, driftElapsed * 0.022 * strength));
+          targetDriftScale = Math.max(0.82, 1.24 - Math.min(0.36, driftElapsed * 0.022 * strength));
         } else if (drift === "panLeft") {
-          driftScale = 1.06;
-          driftX = Math.min(w * 0.18, driftElapsed * 18 * strength);
+          targetDriftScale = 1.06;
+          targetDriftX = Math.min(w * 0.18, driftElapsed * 18 * strength);
         } else if (drift === "panRight") {
-          driftScale = 1.06;
-          driftX = -Math.min(w * 0.18, driftElapsed * 18 * strength);
+          targetDriftScale = 1.06;
+          targetDriftX = -Math.min(w * 0.18, driftElapsed * 18 * strength);
         } else if (drift === "diveIn") {
-          driftScale = 1 + Math.min(0.32, driftElapsed * 0.024 * strength);
-          driftX = -Math.min(w * 0.07, driftElapsed * 7 * strength);
-          driftY = -Math.min(h * 0.06, driftElapsed * 6 * strength);
-          driftRot = Math.min(2.4, driftElapsed * 0.25 * strength);
+          targetDriftScale = 1 + Math.min(0.32, driftElapsed * 0.024 * strength);
+          targetDriftX = -Math.min(w * 0.07, driftElapsed * 7 * strength);
+          targetDriftY = -Math.min(h * 0.06, driftElapsed * 6 * strength);
+          targetDriftRot = Math.min(2.4, driftElapsed * 0.25 * strength);
         } else if (drift === "dutchTilt") {
-          driftScale = 1.08;
-          driftRot = Math.sin(tSec * 0.55) * 3.6 * strength;
+          targetDriftScale = 1.08;
+          targetDriftRot = Math.sin(tSec * 0.55) * 3.6 * strength;
         } else if (drift === "chaseBump") {
-          driftScale = 1.06;
-          driftY = -Math.abs(Math.sin(tSec * 7.2)) * 7.5 * strength;
-          driftX = Math.sin(tSec * 3.6) * 5 * strength;
-          driftRot = Math.sin(tSec * 3.6) * 0.95 * strength;
+          targetDriftScale = 1.06;
+          targetDriftY = -Math.abs(Math.sin(tSec * 7.2)) * 7.5 * strength;
+          targetDriftX = Math.sin(tSec * 3.6) * 5 * strength;
+          targetDriftRot = Math.sin(tSec * 3.6) * 0.95 * strength;
         }
       }
+
+      const sd = smoothDriftRef.current;
+      if (dragRef.current?.kind === "pan") {
+        sd.scale = 1;
+        sd.x = 0;
+        sd.y = 0;
+        sd.rot = 0;
+      } else {
+        const damp = 0.14;
+        sd.scale += (targetDriftScale - sd.scale) * damp;
+        sd.x += (targetDriftX - sd.x) * damp;
+        sd.y += (targetDriftY - sd.y) * damp;
+        sd.rot += (targetDriftRot - sd.rot) * damp;
+        if (Math.abs(sd.scale - targetDriftScale) < 0.0002) sd.scale = targetDriftScale;
+        if (Math.abs(sd.x - targetDriftX) < 0.05) sd.x = targetDriftX;
+        if (Math.abs(sd.y - targetDriftY) < 0.05) sd.y = targetDriftY;
+        if (Math.abs(sd.rot - targetDriftRot) < 0.005) sd.rot = targetDriftRot;
+      }
+
+      const driftScale = sd.scale;
+      const driftX = sd.x;
+      const driftY = sd.y;
+      const driftRot = sd.rot;
 
       const cam = renderCamRef.current;
       const baseScale = w / Math.max(200, cam.viewWidth);
@@ -1286,6 +1358,7 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
       window.cancelAnimationFrame(rafId);
       if (wheelCommitTimerRef.current) clearTimeout(wheelCommitTimerRef.current);
       if (impactTimerRef.current) clearTimeout(impactTimerRef.current);
+      if (transitionTimerRef.current) clearTimeout(transitionTimerRef.current);
     };
   }, []);
 
@@ -1295,6 +1368,10 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
     onInlinePromptChange?.(null);
     e.currentTarget.setPointerCapture(e.pointerId);
     tweenRef.current = null;
+    smoothDriftRef.current = { scale: 1, x: 0, y: 0, rot: 0 };
+    if (stateRef.current.followTokenId) {
+      onPanCancelFollow?.();
+    }
     dragRef.current = {
       kind: "pan",
       startX: e.clientX,
@@ -1576,7 +1653,6 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
   }, [role, cleanPreview, stagingMode, draftCues, sceneItems, pendingPositions, sceneDpi]);
 
   const fontFamily = resolveFontFamily(theaterState.fontStyle);
-  const transitionClass = resolveTransitionClass(theaterState.transition);
   const isBarFrame =
     theaterState.frameOverlay === "letterbox" || theaterState.frameOverlay === "wideCinema";
   const barHeightCss = theaterState.frameOverlay === "wideCinema" ? "13.5%" : "9.5%";
@@ -1841,8 +1917,7 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
       }}
     >
       <Box
-        key={`tr-${transitionKey}`}
-        className={transitionClass}
+        ref={transitionWrapRef}
         sx={{ position: "absolute", inset: 0, overflow: "hidden" }}
       >
         <Box ref={stageMotionRef} sx={{ position: "absolute", inset: 0, overflow: "hidden" }}>

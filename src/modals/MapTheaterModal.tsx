@@ -30,6 +30,11 @@ import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import BookmarkAddRoundedIcon from "@mui/icons-material/BookmarkAddRounded";
 import RestartAltRoundedIcon from "@mui/icons-material/RestartAltRounded";
 import RestoreRoundedIcon from "@mui/icons-material/RestoreRounded";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import HelpOutlineRoundedIcon from "@mui/icons-material/HelpOutlineRounded";
+import VideocamRoundedIcon from "@mui/icons-material/VideocamRounded";
+import VideocamOffRoundedIcon from "@mui/icons-material/VideocamOffRounded";
+import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
 import PersonRoundedIcon from "@mui/icons-material/PersonRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import BoltRoundedIcon from "@mui/icons-material/BoltRounded";
@@ -77,7 +82,6 @@ import {
   SlideImpact,
   SlidePortraitEffect,
   SlideFontStyle,
-  SlideTextSize,
   SlideTextAnimation,
   SlideTypewriterSpeed,
   MapDirectorPreset,
@@ -677,6 +681,10 @@ export function MapTheaterModal() {
   const initialSnapshotRef = useRef<TokenOriginSnapshot[]>([]);
   const [hasInitialSnapshot, setHasInitialSnapshot] = useState<boolean>(false);
 
+  // Separate static framing from live camera motion during editing
+  const [motionPreview, setMotionPreview] = useState<boolean>(false);
+  const [previewingMotion, setPreviewingMotion] = useState<boolean>(false);
+  const previewMotionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Staging ghost destinations, active glides, and visual state
   const [draftCues, setDraftCues] = useState<Record<string, MapBeatTokenCue>>({});
   const [activeGlides, setActiveGlides] = useState<Record<string, ActiveTokenGlide>>({});
@@ -744,6 +752,11 @@ export function MapTheaterModal() {
       clearTimeout(chainTimerRef.current);
       chainTimerRef.current = null;
     }
+    if (previewMotionTimerRef.current) {
+      clearTimeout(previewMotionTimerRef.current);
+      previewMotionTimerRef.current = null;
+    }
+    setPreviewingMotion(false);
     for (const t of beatEffectTimersRef.current) clearTimeout(t);
     beatEffectTimersRef.current = [];
   }, []);
@@ -937,7 +950,20 @@ export function MapTheaterModal() {
     setResetPositionsKey((k) => k + 1);
     showToast(`已將 ${changedIds.length} 個棋子還原至開演前站位`);
   };
-
+  // Refresh the baseline snapshot to the current scene token positions and visibility
+  const handleCaptureInitialSnapshot = () => {
+    playClickSound();
+    initialSnapshotRef.current = sceneItemsRef.current
+      .filter((it) => it.layer === "CHARACTER" || it.layer === "MOUNT" || it.layer === "PROP")
+      .map((it) => ({
+        id: it.id,
+        x: it.position.x,
+        y: it.position.y,
+        visible: it.visible,
+      }));
+    setHasInitialSnapshot(initialSnapshotRef.current.length > 0);
+    showToast(`已更新開演前站位基準，共 ${initialSnapshotRef.current.length} 個棋子`);
+  };
   // Player lock heartbeat
   useEffect(() => {
     if (role !== "PLAYER") return;
@@ -1461,7 +1487,19 @@ export function MapTheaterModal() {
       targetPlayerIds: targetsRef.current,
     }).catch(() => {});
   }, []);
-
+  // Automatically release camera follow tracking when DM pans manually
+  const handlePanCancelFollow = useCallback(() => {
+    if (previewMotionTimerRef.current) {
+      clearTimeout(previewMotionTimerRef.current);
+      previewMotionTimerRef.current = null;
+    }
+    setPreviewingMotion(false);
+    updateTheaterState((prev) => {
+      if (!prev.followTokenId) return prev;
+      return { ...prev, followTokenId: undefined };
+    }, true);
+    showToast("已手動取景並解除角色跟拍");
+  }, [updateTheaterState, showToast]);
   const handleCameraCommit = useCallback(
     (cam: { x: number; y: number; viewWidth: number }, immediate: boolean) => {
       updateTheaterState(
@@ -1651,6 +1689,8 @@ export function MapTheaterModal() {
 
   const handlePreviewStagedPaths = () => {
     const glides: ActiveTokenGlide[] = [];
+    let maxSpanMs = Math.round((theaterState.cameraDurationSec ?? 0.9) * 1000);
+
     for (const cue of Object.values(draftCues)) {
       const item = sceneItems.find((i) => i.id === cue.tokenId);
       if (!item) continue;
@@ -1658,6 +1698,9 @@ export function MapTheaterModal() {
       const fromX = typeof cue.fromX === "number" ? cue.fromX : curPos.x;
       const fromY = typeof cue.fromY === "number" ? cue.fromY : curPos.y;
       if (Math.hypot(cue.x - fromX, cue.y - fromY) <= 10) continue;
+      const delayMs = Math.round((cue.delaySec || 0) * 1000);
+      const durationMs = moveStyleDurationMs(cue.moveStyle);
+      if (delayMs + durationMs > maxSpanMs) maxSpanMs = delayMs + durationMs;
       glides.push({
         tokenId: cue.tokenId,
         fromX,
@@ -1667,17 +1710,33 @@ export function MapTheaterModal() {
         curve: cue.pathCurve || "straight",
         moveStyle: cue.moveStyle || "normal",
         startTime: performance.now(),
-        delayMs: Math.round((cue.delaySec || 0) * 1000),
-        durationMs: moveStyleDurationMs(cue.moveStyle),
+        delayMs,
+        durationMs,
       });
     }
-    if (glides.length === 0) {
-      showToast("請先在走位幻影模式下拖曳棋子拉出目標落點");
+
+    const hasMotion =
+      (theaterState.cameraDrift && theaterState.cameraDrift !== "none") ||
+      Boolean(theaterState.followTokenId);
+    const hasImpact = beatImpactDraft !== "none";
+
+    if (glides.length === 0 && !hasMotion && !hasImpact) {
+      showToast("請先拉出走位落點、或設定運鏡與衝擊效果");
       return;
     }
-    startLocalGlides(glides, false);
 
-    if (beatImpactDraft !== "none") {
+    if (glides.length > 0) {
+      startLocalGlides(glides, false);
+    }
+
+    setPreviewingMotion(true);
+    if (previewMotionTimerRef.current) clearTimeout(previewMotionTimerRef.current);
+    previewMotionTimerRef.current = setTimeout(() => {
+      setPreviewingMotion(false);
+      previewMotionTimerRef.current = null;
+    }, Math.max(2600, maxSpanMs + 1400));
+
+    if (hasImpact) {
       const impDelayMs = Math.round(beatImpactDelayDraft * 1000);
       const t = setTimeout(() => {
         setImpactEvent({ kind: beatImpactDraft, key: Date.now() });
@@ -1685,7 +1744,9 @@ export function MapTheaterModal() {
       beatEffectTimersRef.current.push(t);
     }
 
-    showToast(`預演 ${glides.length} 位角色的獨立走位路徑`);
+    showToast(
+      glides.length > 0 ? `預演本拍 ${glides.length} 位角色走位與動態` : "預演本拍運鏡與特效"
+    );
   };
 
   // =========================================================================
@@ -2256,7 +2317,43 @@ export function MapTheaterModal() {
     );
     setActiveBeatIdx(Math.min(idx, nextBeats.length - 1));
   };
+  // Duplicate a beat and insert the copy immediately to the right of the source card
+  const handleDuplicateBeat = (idx: number) => {
+    if (!activeScript || !activeScript.beats[idx]) return;
+    playClickSound();
+    cancelBeatTimers();
+    setIsAutoPlaying(false);
 
+    const source = activeScript.beats[idx];
+    const cloned: MapCutsceneBeat = {
+      ...source,
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      camera: { ...source.camera },
+      tokenCues: source.tokenCues.map((c) => ({ ...c })),
+      spellCues: source.spellCues
+        ? source.spellCues.map((s) => ({
+            ...s,
+            id: `sp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            parameters: s.parameters ? { ...s.parameters } : undefined,
+            targets: s.targets.map((t) => ({ ...t, position: { ...t.position } })),
+          }))
+        : undefined,
+    };
+
+    const nextBeats = [...activeScript.beats];
+    nextBeats.splice(idx + 1, 0, cloned);
+    commitScripts(
+      scripts.map((s) =>
+        s.id === activeScript.id ? { ...s, beats: nextBeats, updatedAt: Date.now() } : s
+      )
+    );
+
+    const nextDrafts: Record<string, MapBeatTokenCue> = {};
+    for (const cue of cloned.tokenCues) nextDrafts[cue.tokenId] = { ...cue };
+    setDraftCues(nextDrafts);
+    setActiveBeatIdx(idx + 1);
+    showToast(`已複製並插入至第 #${idx + 2} 拍`);
+  };
   // Play an independent beat silently without transition click sounds
   const handlePlayBeat = async (beatIdx: number) => {
     if (!activeScript) return;
@@ -2777,6 +2874,18 @@ export function MapTheaterModal() {
   const textMuted = isDark ? "rgba(255,255,255,0.6)" : "rgba(15,23,42,0.6)";
 
   const effectiveStagingMode = studioMode === "script" && stagingMode;
+  const isStageMotionActive = isAutoPlaying || motionPreview || previewingMotion;
+  const canPreviewBeat =
+    stagedGhostCount > 0 ||
+    (Boolean(theaterState.cameraDrift) && theaterState.cameraDrift !== "none") ||
+    Boolean(theaterState.followTokenId) ||
+    beatImpactDraft !== "none";
+
+  const adaptiveInputStyle = {
+    backgroundColor: isDark ? "rgba(0,0,0,0.3)" : "rgba(15,23,42,0.06)",
+    border: `1px solid ${isDark ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.18)"}`,
+    color: textMain,
+  };
 
   const renderDirectorDrawer = (
     key: DirectorDrawerKey,
@@ -2858,7 +2967,7 @@ export function MapTheaterModal() {
       >
         <Stack direction="row" alignItems="center" spacing={0.85} sx={{ flexShrink: 0 }}>
           <MapRoundedIcon sx={{ color: "#34d399", fontSize: 18 }} />
-          <Typography sx={{ fontSize: 13, fontWeight: 900 }}>地圖過場導演台</Typography>
+          <Typography sx={{ fontSize: 13, fontWeight: 900 }}>過場劇情</Typography>
 
           <Stack direction="row" spacing={0.3} sx={{ p: 0.3, borderRadius: 99, bgcolor: bgSubtle, border: `1px solid ${borderCol}` }}>
             <Button
@@ -2911,7 +3020,7 @@ export function MapTheaterModal() {
         </Stack>
 
         <Stack direction="row" alignItems="center" spacing={0.45} sx={{ flex: 1, minWidth: 0, overflowX: "auto", px: 0.5 }}>
-          {isLiveBroadcasting ? (
+          {isLiveBroadcasting && (
             <>
               <Typography sx={{ fontSize: 10.5, fontWeight: "bold", color: textMuted, flexShrink: 0 }}>
                 點名放行：
@@ -2958,23 +3067,30 @@ export function MapTheaterModal() {
                 </Button>
               )}
             </>
-          ) : (
-            <Typography sx={{ fontSize: 10.5, color: textMuted }} noWrap>
-              {studioMode === "live"
-                ? "即時模式：直拖棋子移動・雙擊棋子發頭頂對話・雙擊空地發旁白"
-                : "劇本模式：各拍獨立起終點走位・點擊節拍即顯示專屬曲線路徑"}
-            </Typography>
           )}
         </Stack>
 
         <Stack direction="row" alignItems="center" spacing={0.55} sx={{ flexShrink: 0 }}>
+          <FloatingHoverCard
+            content={
+              studioMode === "live"
+                ? "即時演出操作：拖曳空地移動鏡頭・滾輪縮放・直拖棋子移動・雙擊棋子發頭頂對話・雙擊空地發旁白"
+                : "劇本編排操作：拖曳棋子拉出本拍起終點路徑・編輯時預設靜止構圖以防滑鼠偏移・按空白鍵或方向鍵切換節拍"
+            }
+            cardWidth={240}
+          >
+            <IconButton size="small" sx={{ p: 0.45, bgcolor: bgSubtle, color: textMuted }}>
+              <HelpOutlineRoundedIcon sx={{ fontSize: 16 }} />
+            </IconButton>
+          </FloatingHoverCard>
+
           {isLiveBroadcasting ? (
             <Button size="small" onClick={() => handleStopBroadcast(false)} sx={{ borderRadius: 99, px: 1.65, fontSize: 11, fontWeight: 900, bgcolor: "#e11d48", color: "white", "&:hover": { bgcolor: "#be123c" } }}>
               結束廣播
             </Button>
           ) : (
             <Button size="small" startIcon={<CastConnectedRoundedIcon sx={{ fontSize: 15 }} />} onClick={handleStartBroadcast} sx={{ borderRadius: 99, px: 1.65, fontSize: 11, fontWeight: 900, bgcolor: "#34d399", color: "#0f172a", "&:hover": { bgcolor: "#6ee7b7" } }}>
-              開始鎖定廣播
+              開始廣播
             </Button>
           )}
 
@@ -3026,24 +3142,24 @@ export function MapTheaterModal() {
                     onClick={() => { playClickSound(); setStagingMode(false); }}
                     sx={{ height: 23, fontSize: 10, fontWeight: 900, flexShrink: 0, bgcolor: !stagingMode ? "#bb99ff" : "rgba(255,255,255,0.08)", color: !stagingMode ? "#0f172a" : "rgba(255,255,255,0.72)" }}
                   />
+                  {canPreviewBeat && (
+                    <Button
+                      size="small"
+                      startIcon={<PlayArrowRoundedIcon sx={{ fontSize: 13 }} />}
+                      onClick={handlePreviewStagedPaths}
+                      sx={{ borderRadius: 99, px: 1.15, py: 0.12, fontSize: 10, fontWeight: 900, flexShrink: 0, bgcolor: "rgba(56,189,248,0.22)", color: "#7dd3fc" }}
+                    >
+                      {stagedGhostCount > 0 ? `預演本拍 ${stagedGhostCount}` : "預演動態"}
+                    </Button>
+                  )}
                   {stagedGhostCount > 0 && (
-                    <>
-                      <Button
-                        size="small"
-                        startIcon={<PlayArrowRoundedIcon sx={{ fontSize: 13 }} />}
-                        onClick={handlePreviewStagedPaths}
-                        sx={{ borderRadius: 99, px: 1.15, py: 0.12, fontSize: 10, fontWeight: 900, flexShrink: 0, bgcolor: "rgba(56,189,248,0.22)", color: "#7dd3fc" }}
-                      >
-                        預演本拍 {stagedGhostCount}
-                      </Button>
-                      <Button
-                        size="small"
-                        onClick={handleClearGhostsAndReset}
-                        sx={{ borderRadius: 99, px: 1, py: 0.12, fontSize: 10, fontWeight: "bold", flexShrink: 0, color: "#fda4af", bgcolor: "rgba(244,63,94,0.14)" }}
-                      >
-                        清空並歸位
-                      </Button>
-                    </>
+                    <Button
+                      size="small"
+                      onClick={handleClearGhostsAndReset}
+                      sx={{ borderRadius: 99, px: 1, py: 0.12, fontSize: 10, fontWeight: "bold", flexShrink: 0, color: "#fda4af", bgcolor: "rgba(244,63,94,0.14)" }}
+                    >
+                      清空並歸位
+                    </Button>
                   )}
                 </>
               )}
@@ -3072,8 +3188,44 @@ export function MapTheaterModal() {
             </Stack>
 
             <Stack direction="row" alignItems="center" spacing={0.35} sx={{ flexShrink: 0 }}>
+              <FloatingHoverCard
+                content={
+                  motionPreview
+                    ? "目前開啟持續運鏡與跟拍預覽；手動拖曳地圖將自動解除跟拍"
+                    : "目前為靜止構圖編輯模式，確保滑鼠拖曳零偏移；玩家端廣播不受影響，點擊可即時檢視運鏡動態"
+                }
+                cardWidth={210}
+              >
+                <Chip
+                  size="small"
+                  icon={motionPreview ? <VideocamRoundedIcon sx={{ fontSize: 13 }} /> : <VideocamOffRoundedIcon sx={{ fontSize: 13 }} />}
+                  label={motionPreview ? "動態預覽" : "靜止構圖"}
+                  onClick={() => {
+                    playClickSound();
+                    setMotionPreview((p) => !p);
+                  }}
+                  sx={{
+                    height: 23,
+                    fontSize: 10,
+                    fontWeight: "bold",
+                    bgcolor: motionPreview ? "#38bdf8" : "rgba(255,255,255,0.08)",
+                    color: motionPreview ? "#0f172a" : "rgba(255,255,255,0.78)",
+                  }}
+                />
+              </FloatingHoverCard>
+
+              <FloatingHoverCard content="將目前場上全部棋子位置釘選為新的開演前基準" cardWidth={185}>
+                <IconButton
+                  size="small"
+                  onClick={handleCaptureInitialSnapshot}
+                  sx={{ p: 0.35, bgcolor: "rgba(255,255,255,0.08)", color: "#fcd34d" }}
+                >
+                  <PushPinRoundedIcon sx={{ fontSize: 14 }} />
+                </IconButton>
+              </FloatingHoverCard>
+
               {hasInitialSnapshot && (
-                <FloatingHoverCard content="將所有棋子一鍵還原至進入過場劇院前的原始戰場位置與顯隱" cardWidth={195}>
+                <FloatingHoverCard content="將所有棋子一鍵還原至開演前基準站位與顯隱" cardWidth={185}>
                   <Chip
                     size="small"
                     icon={<RestoreRoundedIcon sx={{ fontSize: 13 }} />}
@@ -3083,6 +3235,7 @@ export function MapTheaterModal() {
                   />
                 </FloatingHoverCard>
               )}
+
               <FloatingHoverCard content={cleanPreview ? "目前為純淨玩家視角，點擊顯示輔助線與隱藏棋子" : "點擊切換為純淨玩家成品視角"} cardWidth={185}>
                 <Chip
                   size="small"
@@ -3127,6 +3280,7 @@ export function MapTheaterModal() {
                 cameraCommand={cameraCommand}
                 cleanPreview={cleanPreview}
                 stagingMode={effectiveStagingMode}
+                motionActive={isStageMotionActive}
                 selectedTokenId={selectedTokenId}
                 draftCues={draftCues}
                 activeGlides={activeGlides}
@@ -3144,6 +3298,7 @@ export function MapTheaterModal() {
                 onTokenDoubleClick={handleTokenDoubleClick}
                 onCameraCommit={handleCameraCommit}
                 onCameraStream={handleCameraStream}
+                onPanCancelFollow={handlePanCancelFollow}
                 onDraftGhostMove={handleDraftGhostMove}
                 onDirectTokenDrag={handleDirectTokenDrag}
                 onInlinePromptChange={setInlinePrompt}
@@ -3312,7 +3467,8 @@ export function MapTheaterModal() {
                         value={speakerDraft}
                         onChange={(e) => setSpeakerDraft(e.target.value)}
                         placeholder={speechModeDraft === "bubble" ? "顯示名稱" : "旁白標題"}
-                        className="w-full rounded-full bg-black/30 border border-white/15 px-3 py-1 text-xs font-bold outline-none focus:border-[#bb99ff]"
+                        style={adaptiveInputStyle}
+                        className="w-full rounded-full px-3 py-1 text-xs font-bold outline-none focus:border-[#bb99ff]"
                       />
                     )}
                     <textarea
@@ -3331,7 +3487,8 @@ export function MapTheaterModal() {
                       }}
                       rows={2}
                       placeholder="輸入台詞按 Enter 立即演出，支援 **重點**"
-                      className="w-full rounded-xl bg-black/30 border border-white/15 p-2 text-xs outline-none resize-none focus:border-[#bb99ff]"
+                      style={adaptiveInputStyle}
+                      className="w-full rounded-xl p-2 text-xs outline-none resize-none focus:border-[#bb99ff]"
                     />
                     <Stack direction="row" spacing={0.5}>
                       <Button
@@ -3372,11 +3529,11 @@ export function MapTheaterModal() {
                           onClick={() => handleToggleTokenVisibility(selectedToken)}
                           sx={{ minWidth: 0, px: 1.05, py: 0.18, borderRadius: 99, fontSize: 10.5, fontWeight: 900, bgcolor: selectedToken.visible ? "rgba(52,211,153,0.2)" : "rgba(251,191,36,0.3)", color: selectedToken.visible ? "#34d399" : "#fbbf24" }}
                         >
-                          {selectedToken.visible ? "顯示中" : "伏兵現身"}
+                          {selectedToken.visible ? "顯示中" : "隱藏中"}
                         </Button>
                       </Stack>
 
-                      <Typography sx={{ fontSize: 10, color: textMuted, mb: 0.4 }}>現身光環</Typography>
+                      <Typography sx={{ fontSize: 10, color: textMuted, mb: 0.4 }}>現身效果</Typography>
                       <Stack direction="row" spacing={0.32} flexWrap="wrap" useFlexGap mb={0.7}>
                         {REVEAL_STYLES.map((rv) => (
                           <Chip
@@ -3459,7 +3616,7 @@ export function MapTheaterModal() {
 
                     <Box sx={{ p: 1.05, borderRadius: 2.5, bgcolor: bgSubtle, border: `1px solid ${borderCol}` }}>
                       <Stack direction="row" alignItems="center" justifyContent="space-between">
-                        <Typography sx={{ fontSize: 10.5, fontWeight: 900, color: textMuted }}>演出體型與外觀</Typography>
+                        <Typography sx={{ fontSize: 10.5, fontWeight: 900, color: textMuted }}>體型與外觀</Typography>
                         {(selectedScaleMult !== 1 || selectedRotOffset !== 0 || selectedVisualEff !== "normal") && (
                           <Button size="small" onClick={() => handleUpdateTokenVisual(selectedToken.id, { scaleMult: 1, rotationOffset: 0, visualEffect: "normal" })} sx={{ minWidth: 0, p: 0, fontSize: 10, color: "#fb7185" }}>
                             重置
@@ -3482,7 +3639,7 @@ export function MapTheaterModal() {
                     </Box>
 
                     <Box>
-                      <Typography sx={{ fontSize: 10.5, fontWeight: 900, color: textMuted, mb: 0.45 }}>棋子演出動作</Typography>
+                      <Typography sx={{ fontSize: 10.5, fontWeight: 900, color: textMuted, mb: 0.45 }}>演出動作</Typography>
                       <Stack direction="row" spacing={0.32} flexWrap="wrap" useFlexGap>
                         {TOKEN_ACTIONS.map((ac) => (
                           <Chip key={ac.id} size="small" label={ac.label} onClick={() => handleTriggerTokenAction(selectedToken.id, ac.id)} sx={{ height: 22, fontSize: 10, fontWeight: "bold", bgcolor: tokenActions[selectedToken.id]?.action === ac.id ? "#bb99ff" : bgSubtle, color: tokenActions[selectedToken.id]?.action === ac.id ? "#0f172a" : textMain }} />
@@ -3491,7 +3648,7 @@ export function MapTheaterModal() {
                     </Box>
 
                     <Box>
-                      <Typography sx={{ fontSize: 10.5, fontWeight: 900, color: textMuted, mb: 0.45 }}>頭頂情緒氣泡</Typography>
+                      <Typography sx={{ fontSize: 10.5, fontWeight: 900, color: textMuted, mb: 0.45 }}>情緒氣泡</Typography>
                       <Stack direction="row" spacing={0.32} flexWrap="wrap" useFlexGap>
                         {TOKEN_BUBBLES.map((bb) => (
                           <Chip key={bb.id} size="small" label={bb.label} onClick={() => handleTriggerTokenBubble(selectedToken.id, bb.id)} sx={{ height: 22, fontSize: 10, fontWeight: "bold", bgcolor: `${bb.color}22`, color: bb.color, border: `1px solid ${bb.color}44` }} />
@@ -3837,6 +3994,7 @@ export function MapTheaterModal() {
                         value={spellSearch}
                         onChange={(e) => setSpellSearch(e.target.value)}
                         placeholder={`搜尋全部預設與自訂法術，共 ${embersCatalog.allSpells.length} 項...`}
+                        style={{ color: textMain }}
                         className="flex-1 min-w-0 bg-transparent text-xs outline-none"
                       />
                     </Stack>
@@ -3888,14 +4046,19 @@ export function MapTheaterModal() {
             {/* TAB 3: DEDICATED INSTANT IMPACT & LAYERED DELAY */}
             {inspectorTab === "instant" && (
               <Stack spacing={1.15}>
-                <Box sx={{ p: 1.05, borderRadius: 2.5, bgcolor: "rgba(244,63,94,0.1)", border: "1px solid rgba(251,113,133,0.35)" }}>
-                  <Typography sx={{ fontSize: 11.5, fontWeight: 900, color: "#fda4af", mb: 0.3 }}>
-                    即時一次性震撼演出板
+                <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ px: 0.4 }}>
+                  <Typography sx={{ fontSize: 11.5, fontWeight: 900, color: "#fda4af" }}>
+                    即時震撼衝擊板
                   </Typography>
-                  <Typography sx={{ fontSize: 10.5, color: textMuted, lineHeight: 1.5 }}>
-                    點擊立刻對全場播放一次動畫；劇本模式下自動綁定本拍並可設定延遲秒數。
-                  </Typography>
-                </Box>
+                  <FloatingHoverCard
+                    content="點擊立刻對全場同步播放一次動畫，不改變持久光霧；劇本模式下會自動綁定為本拍衝擊並套用下方延遲秒數"
+                    cardWidth={210}
+                  >
+                    <IconButton size="small" sx={{ p: 0.25, color: textMuted }}>
+                      <HelpOutlineRoundedIcon sx={{ fontSize: 15 }} />
+                    </IconButton>
+                  </FloatingHoverCard>
+                </Stack>
 
                 {studioMode === "script" && (
                   <Box sx={{ p: 0.95, borderRadius: 2, bgcolor: bgSubtle, border: `1px solid ${borderCol}` }}>
@@ -4000,7 +4163,8 @@ export function MapTheaterModal() {
                         value={customPresetName}
                         onChange={(e) => setCustomPresetName(e.target.value)}
                         placeholder="將目前視覺存為收藏情境..."
-                        className="flex-1 min-w-0 rounded-full bg-black/30 border border-white/15 px-2.5 py-1 text-[11px] outline-none"
+                        style={adaptiveInputStyle}
+                        className="flex-1 min-w-0 rounded-full px-2.5 py-1 text-[11px] outline-none"
                       />
                       <Button size="small" startIcon={<StyleRoundedIcon sx={{ fontSize: 13 }} />} onClick={handleSaveCustomPreset} sx={{ borderRadius: 99, px: 1.25, fontSize: 10.5, fontWeight: "bold", bgcolor: "rgba(187,153,255,0.22)", color: "#bb99ff", whiteSpace: "nowrap" }}>
                         收藏
@@ -4256,7 +4420,8 @@ export function MapTheaterModal() {
                           onChange={(e) => setLocationTitleDraft(e.target.value)}
                           onBlur={() => updateTheaterState((p) => ({ ...p, locationTitle: locationTitleDraft.trim(), locationSubtitle: locationSubDraft.trim() }), true)}
                           placeholder="地點主標"
-                          className="flex-1 min-w-0 rounded-full bg-black/30 border border-white/15 px-2.5 py-1 text-[11px] outline-none"
+                          style={adaptiveInputStyle}
+                          className="flex-1 min-w-0 rounded-full px-2.5 py-1 text-[11px] outline-none"
                         />
                         <input
                           type="text"
@@ -4264,7 +4429,8 @@ export function MapTheaterModal() {
                           onChange={(e) => setLocationSubDraft(e.target.value)}
                           onBlur={() => updateTheaterState((p) => ({ ...p, locationTitle: locationTitleDraft.trim(), locationSubtitle: locationSubDraft.trim() }), true)}
                           placeholder="時間副標"
-                          className="w-24 rounded-full bg-black/30 border border-white/15 px-2.5 py-1 text-[11px] outline-none"
+                          style={adaptiveInputStyle}
+                          className="w-24 rounded-full px-2.5 py-1 text-[11px] outline-none"
                         />
                       </Stack>
                     </Box>
@@ -4347,7 +4513,8 @@ export function MapTheaterModal() {
                     const title = e.target.value;
                     commitScripts(scripts.map((s) => (s.id === activeScript.id ? { ...s, title } : s)));
                   }}
-                  className="w-24 rounded-full bg-black/25 border border-white/15 px-2.5 py-1 text-[11px] font-bold outline-none"
+                  style={adaptiveInputStyle}
+                  className="w-24 rounded-full px-2.5 py-1 text-[11px] font-bold outline-none"
                 />
               )}
 
@@ -4393,6 +4560,15 @@ export function MapTheaterModal() {
                 </Stack>
               )}
 
+              <FloatingHoverCard
+                content="全域推進套用於整份劇本；點擊單張節拍卡上的「跟隨」標籤可設為該拍例外，拖曳節拍卡可調整順序"
+                cardWidth={215}
+              >
+                <IconButton size="small" sx={{ p: 0.3, color: textMuted }}>
+                  <HelpOutlineRoundedIcon sx={{ fontSize: 15 }} />
+                </IconButton>
+              </FloatingHoverCard>
+
               <Button size="small" startIcon={<BookmarkAddRoundedIcon sx={{ fontSize: 14 }} />} onClick={handleRecordNewBeat} sx={{ borderRadius: 99, px: 1.3, py: 0.2, fontSize: 10.5, fontWeight: 900, bgcolor: "#34d399", color: "#0f172a" }}>
                 錄製新拍
               </Button>
@@ -4435,7 +4611,7 @@ export function MapTheaterModal() {
           <Stack direction="row" spacing={0.6} sx={{ overflowX: "auto", pb: 0.2, alignItems: "center" }}>
             {!activeScript || activeScript.beats.length === 0 ? (
               <Typography sx={{ fontSize: 11, color: textMuted }}>
-                拖曳棋子拉出本拍獨立走位路徑、設定台詞與延遲後按錄製新拍；平時跟隨劇本全域推進，點擊節拍卡片上的標籤即可設定單拍例外。
+                尚無節拍，構圖並拉出走位路徑後按「錄製新拍」開始編排。
               </Typography>
             ) : (
               activeScript.beats.map((b, idx) => {
@@ -4557,17 +4733,32 @@ export function MapTheaterModal() {
                         )}
                       </Stack>
                     </Box>
-                    <IconButton
-                      size="small"
-                      draggable={false}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleDeleteBeat(idx);
-                      }}
-                      sx={{ p: 0.15, color: textMuted, "&:hover": { color: "#f87171" } }}
-                    >
-                      <CloseIcon sx={{ fontSize: 12 }} />
-                    </IconButton>
+                    <Stack direction="row" alignItems="center" spacing={0.1} sx={{ flexShrink: 0 }}>
+                      <FloatingHoverCard content="複製並直接插入至右側" cardWidth={135}>
+                        <IconButton
+                          size="small"
+                          draggable={false}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDuplicateBeat(idx);
+                          }}
+                          sx={{ p: 0.2, color: textMuted, "&:hover": { color: "#38bdf8" } }}
+                        >
+                          <ContentCopyRoundedIcon sx={{ fontSize: 11.5 }} />
+                        </IconButton>
+                      </FloatingHoverCard>
+                      <IconButton
+                        size="small"
+                        draggable={false}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteBeat(idx);
+                        }}
+                        sx={{ p: 0.15, color: textMuted, "&:hover": { color: "#f87171" } }}
+                      >
+                        <CloseIcon sx={{ fontSize: 12 }} />
+                      </IconButton>
+                    </Stack>
                   </Box>
                 );
               })

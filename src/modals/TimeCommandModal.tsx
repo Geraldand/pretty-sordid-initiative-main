@@ -147,7 +147,7 @@ export function TimeCommandModal() {
         <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1.2}>
           <Stack direction="row" alignItems="center" spacing={1}>
             <AccessTimeRoundedIcon sx={{ color: period.accent }} />
-            <Typography sx={{ fontSize: 16, fontWeight: 900 }}>時間與歷程</Typography>
+            <Typography sx={{ fontSize: 16, fontWeight: 900 }}>時間</Typography>
             <Chip
               size="small"
               label={`${period.label} ${clockText}`}
@@ -333,11 +333,9 @@ export function TimeCommandModal() {
           <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1.2}>
             <Stack direction="row" alignItems="center" spacing={0.75}>
               <EventNoteRoundedIcon sx={{ fontSize: 17, color: "#fb7185" }} />
-              <Typography sx={{ fontSize: 13, fontWeight: 900 }}>劇情天數倒數</Typography>
+              <Typography sx={{ fontSize: 13, fontWeight: 900 }}>事件倒數</Typography>
             </Stack>
-            <Typography sx={{ fontSize: 10, color: "rgba(255,255,255,0.5)" }}>
-              跨午夜 00:00 自動扣 1 天
-            </Typography>
+            
           </Stack>
 
           {role === "GM" && (
@@ -346,7 +344,7 @@ export function TimeCommandModal() {
                 type="text"
                 value={deadlineTitle}
                 onChange={(e) => setDeadlineTitle(e.target.value)}
-                placeholder="例如：血月儀式、商隊啟程"
+                placeholder="例如：儀式倒數、聚會倒數"
                 className="flex-1 min-w-0 rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs font-bold text-white outline-none focus:border-[#bb99ff]"
               />
               <Stack direction="row" alignItems="center" sx={{ bgcolor: "rgba(0,0,0,0.35)", borderRadius: 99, px: 0.5, border: "1px solid rgba(255,255,255,0.12)" }}>
@@ -363,7 +361,7 @@ export function TimeCommandModal() {
           <Box sx={{ flex: 1, overflowY: "auto", pr: 0.5 }}>
             {state.deadlines.length === 0 ? (
               <Typography sx={{ textAlign: "center", fontSize: 12, color: "rgba(255,255,255,0.35)", py: 6 }}>
-                無天數倒數項目
+                無倒數項目
               </Typography>
             ) : (
               <Stack spacing={1}>
@@ -456,11 +454,9 @@ export function TimeCommandModal() {
           <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1.2}>
             <Stack direction="row" alignItems="center" spacing={0.75}>
               <AccessTimeRoundedIcon sx={{ fontSize: 17, color: "#bb99ff" }} />
-              <Typography sx={{ fontSize: 13, fontWeight: 900 }}>法術與火把計時</Typography>
+              <Typography sx={{ fontSize: 13, fontWeight: 900 }}>事件計時</Typography>
             </Stack>
-            <Typography sx={{ fontSize: 10, color: "rgba(255,255,255,0.5)" }}>
-              推進時間自動扣除
-            </Typography>
+            
           </Stack>
 
           {role === "GM" && (

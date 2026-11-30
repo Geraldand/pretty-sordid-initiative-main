@@ -320,7 +320,7 @@ export function ExplorationPanel({
                   "&:hover": { bgcolor: "rgba(52,211,153,0.32)" },
                 }}
               >
-                地圖過場劇院
+                過場劇情
               </Button>
             </FloatingHoverCard>
 
@@ -345,7 +345,7 @@ export function ExplorationPanel({
                   "&:hover": { bgcolor: "rgba(187,153,255,0.34)" },
                 }}
               >
-                幻燈片工坊
+                幻燈片
               </Button>
             </FloatingHoverCard>
           </Box>
@@ -367,9 +367,9 @@ export function ExplorationPanel({
         }}
       >
         {[
-          { id: "time", label: "時間休整", icon: <LocalFireDepartmentRoundedIcon sx={{ fontSize: 13 }} /> },
+          { id: "time", label: "休整", icon: <LocalFireDepartmentRoundedIcon sx={{ fontSize: 13 }} /> },
           { id: "env", label: `環境 (${state.envRules.length})`, icon: <TerrainRoundedIcon sx={{ fontSize: 13 }} /> },
-          { id: "rules", label: "規則速查", icon: <MenuBookRoundedIcon sx={{ fontSize: 13 }} /> },
+          { id: "rules", label: "規則", icon: <MenuBookRoundedIcon sx={{ fontSize: 13 }} /> },
         ].map((t) => {
           const active = subTab === t.id;
           return (
@@ -568,7 +568,7 @@ export function ExplorationPanel({
             >
               <Stack direction="row" alignItems="center" justifyContent="space-between" mb={1}>
                 <Typography sx={{ fontSize: 11.5, fontWeight: 900, color: mutedText }}>
-                  進行中計時與倒數
+                  計時與倒數
                 </Typography>
                 <Button
                   size="small"
@@ -588,13 +588,13 @@ export function ExplorationPanel({
                     "&:hover": { bgcolor: "rgba(187,153,255,0.14)" },
                   }}
                 >
-                  {role === "GM" ? "管理計時" : "詳情"}
+                  {role === "GM" ? "管理" : "詳情"}
                 </Button>
               </Stack>
 
               {state.deadlines.length === 0 && state.timers.length === 0 ? (
                 <Typography sx={{ fontSize: 11.5, color: mutedText, textAlign: "center", py: 2 }}>
-                  目前沒有進行中的火把計時或劇情倒數
+                  目前沒有進行中的計時或倒數
                 </Typography>
               ) : (
                 <Stack spacing={0.85}>

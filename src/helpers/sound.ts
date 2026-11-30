@@ -1,14 +1,17 @@
 const SOUND_MUTE_KEY = "pretty-sordid-initiative/sound-muted";
 const SOUND_VOLUME_KEY = "pretty-sordid-initiative/sound-volume";
 
-let turnAudioInstance: HTMLAudioElement | null = null;
+const audioPool: Record<string, HTMLAudioElement> = {};
+let audioUnlocked = false;
 
-function getTurnAudio(): HTMLAudioElement | null {
+function getPooledAudio(filename: string): HTMLAudioElement | null {
   if (typeof Audio === "undefined") return null;
-  if (!turnAudioInstance) {
-    turnAudioInstance = new Audio(`${import.meta.env.BASE_URL}turn.mp3`);
+  if (!audioPool[filename]) {
+    const audio = new Audio(`${import.meta.env.BASE_URL}${filename}`);
+    audio.preload = "auto";
+    audioPool[filename] = audio;
   }
-  return turnAudioInstance;
+  return audioPool[filename];
 }
 
 export function getSoundVolume(): number {
@@ -51,43 +54,15 @@ export function setSoundMuted(muted: boolean): void {
   }
 }
 
-function playOneShot(filename: string, baseVolume: number): void {
+function playPooledSound(filename: string, baseVolume: number): void {
   if (getSoundMuted()) return;
   const master = getSoundVolume();
   if (master <= 0) return;
   try {
-    const audio = new Audio(`${import.meta.env.BASE_URL}${filename}`);
-    audio.volume = Math.max(0, Math.min(1, baseVolume * master));
-    audio.play().catch(() => {});
-  } catch {
-    // Ignore audio playback errors
-  }
-}
-
-export function playClickSound(): void {
-  playOneShot("click.mp3", 0.22);
-}
-
-export function playRollSound(): void {
-  playOneShot("roll.mp3", 0.35);
-}
-
-export function playSwitchSound(): void {
-  playOneShot("switch.mp3", 0.38);
-}
-
-export function playHealingSound(): void {
-  playOneShot("healing.mp3", 0.42);
-}
-
-export function playTurnSound(): void {
-  if (getSoundMuted()) return;
-  const master = getSoundVolume();
-  if (master <= 0) return;
-  try {
-    const audio = getTurnAudio();
+    const audio = getPooledAudio(filename);
     if (!audio) return;
-    audio.volume = Math.max(0, Math.min(1, 0.14 * master));
+    audio.muted = false;
+    audio.volume = Math.max(0, Math.min(1, baseVolume * master));
     audio.currentTime = 0;
     audio.play().catch(() => {});
   } catch {
@@ -95,18 +70,72 @@ export function playTurnSound(): void {
   }
 }
 
-export function unlockTurnAudio(): void {
+export function playClickSound(): void {
+  playPooledSound("click.mp3", 0.22);
+}
+
+export function playRollSound(): void {
+  playPooledSound("roll.mp3", 0.35);
+}
+
+export function playSwitchSound(): void {
+  playPooledSound("switch.mp3", 0.38);
+}
+
+export function playHealingSound(): void {
+  playPooledSound("healing.mp3", 0.42);
+}
+
+export function playTurnSound(): void {
+  playPooledSound("turn.mp3", 0.14);
+}
+
+// Silently prime audio context and cached sound elements during a user gesture
+export function unlockAllAudio(): void {
+  if (audioUnlocked) return;
+  audioUnlocked = true;
+
   try {
-    const audio = getTurnAudio();
-    if (!audio) return;
-    audio
-      .play()
-      .then(() => {
-        audio.pause();
-        audio.currentTime = 0;
-      })
-      .catch(() => {});
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(ctx.destination);
+      src.start(0);
+    }
   } catch {
-    // Ignore audio unlock errors
+    // Ignore Web Audio unlock errors
   }
+
+  const preloadFiles = ["turn.mp3", "switch.mp3", "roll.mp3", "healing.mp3"];
+  for (const file of preloadFiles) {
+    try {
+      const audio = getPooledAudio(file);
+      if (!audio) continue;
+      audio.muted = true;
+      audio
+        .play()
+        .then(() => {
+          audio.pause();
+          audio.currentTime = 0;
+          audio.muted = false;
+        })
+        .catch(() => {
+          audio.muted = false;
+        });
+    } catch {
+      // Ignore individual element unlock errors
+    }
+  }
+}
+
+export function unlockTurnAudio(): void {
+  unlockAllAudio();
 }
