@@ -28,7 +28,8 @@ import {
   TheaterImpactOverlay,
 } from "./TheaterEffectsLayer";
 import { CanvasAtmosphereLayer } from "./CanvasAtmosphereLayer";
-
+import { EmbersVisualSpawnPacket } from "../helpers/embersSpellBridge";
+import { EmbersProjectedItem, EmbersSpawnedEffect } from "./EmbersCutsceneEffects";
 export interface ActiveTokenGlide {
   tokenId: string;
   fromX: number;
@@ -70,6 +71,8 @@ export interface MapCutsceneStageProps {
   draftCues: Record<string, MapBeatTokenCue>;
   activeGlides: Record<string, ActiveTokenGlide>;
   embersVisualItems?: ObrImage[];
+  embersSpawns?: EmbersVisualSpawnPacket[];
+  onEmbersSpawnComplete?: (spawnId: string) => void;
   pendingPositions: Record<string, { x: number; y: number; ts: number }>;
   tokenActions: Record<string, { action: TokenCutsceneAction; key: number }>;
   tokenBubbles: Record<string, { bubble: TokenBubbleType; key: number }>;
@@ -547,80 +550,6 @@ const TokenEmotionBubble = memo(function TokenEmotionBubble({
   );
 });
 
-// Project native Embers scene and local items directly into cutscene world space
-const EmbersProjectedItem = memo(function EmbersProjectedItem({
-  item,
-  sceneDpi,
-}: {
-  item: ObrImage;
-  sceneDpi: number;
-}) {
-  if (item.visible === false) return null;
-  const itemDpi = item.grid?.dpi || sceneDpi || 150;
-  const worldW = (item.image.width / itemDpi) * sceneDpi;
-  const worldH = (item.image.height / itemDpi) * sceneDpi;
-  const offX = ((item.grid?.offset?.x || 0) / itemDpi) * sceneDpi;
-  const offY = ((item.grid?.offset?.y || 0) / itemDpi) * sceneDpi;
-  const sx = item.scale?.x ?? 1;
-  const sy = item.scale?.y ?? 1;
-  const isVideo =
-    item.image.mime === "video/webm" || item.image.url.toLowerCase().includes(".webm");
-
-  return (
-    <Box
-      sx={{
-        position: "absolute",
-        left: item.position.x,
-        top: item.position.y,
-        transformOrigin: "0 0",
-        transform: `rotate(${item.rotation || 0}deg) scale(${sx}, ${sy})`,
-        pointerEvents: "none",
-        zIndex: 46,
-      }}
-    >
-      <Box
-        sx={{
-          position: "absolute",
-          left: -offX,
-          top: -offY,
-          width: worldW,
-          height: worldH,
-          pointerEvents: "none",
-        }}
-      >
-        {isVideo ? (
-          <video
-            src={item.image.url}
-            autoPlay
-            loop
-            muted
-            playsInline
-            style={{
-              width: "100%",
-              height: "100%",
-              display: "block",
-              objectFit: "fill",
-              pointerEvents: "none",
-            }}
-          />
-        ) : (
-          <img
-            src={item.image.url}
-            alt=""
-            draggable={false}
-            style={{
-              width: "100%",
-              height: "100%",
-              display: "block",
-              objectFit: "fill",
-              pointerEvents: "none",
-            }}
-          />
-        )}
-      </Box>
-    </Box>
-  );
-});
 
 export const MapCutsceneStage = memo(function MapCutsceneStage({
   role,
@@ -635,6 +564,8 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
   draftCues,
   activeGlides,
   embersVisualItems = [],
+  embersSpawns = [],
+  onEmbersSpawnComplete,
   pendingPositions,
   tokenActions,
   tokenBubbles,
@@ -2047,9 +1978,17 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
                 );
               })}
 
-              {/* Native Embers scene and local spell animation projection layer */}
+              {/* Native Embers persistent scene items and timed visual spawns */}
               {embersVisualItems.map((emItem) => (
                 <EmbersProjectedItem key={emItem.id} item={emItem} sceneDpi={sceneDpi} />
+              ))}
+              {embersSpawns.map((spawn) => (
+                <EmbersSpawnedEffect
+                  key={spawn.spawnId}
+                  spawn={spawn}
+                  sceneDpi={sceneDpi}
+                  onComplete={onEmbersSpawnComplete}
+                />
               ))}
 
               {/* GM-only Ghost Markers: shows destination ghost while staging, or start ghost after beat arrives */}

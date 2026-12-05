@@ -30,6 +30,7 @@ import FlipRoundedIcon from "@mui/icons-material/FlipRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import ExpandLessRoundedIcon from "@mui/icons-material/ExpandLessRounded";
 import StyleRoundedIcon from "@mui/icons-material/StyleRounded";
+import ExitToAppRoundedIcon from "@mui/icons-material/ExitToAppRounded";
 import {
   SlideshowChapter,
   SlideEntry,
@@ -60,7 +61,10 @@ import {
   SCENE_STYLE_PRESETS,
   SLIDESHOW_MODAL_ID,
   THEATER_LOCK_CHANNEL_NAME,
+  THEATER_RETURN_BAR_ID,
   setLiveTheaterBeacon,
+  parseLiveTheaterBeacon,
+  openTheaterReturnBar,
   resolveChapterSettings,
   loadChaptersFromIDB,
   saveChaptersToIDB,
@@ -364,6 +368,11 @@ export function SlideshowModal() {
   const [isPlayerLockedLive, setIsPlayerLockedLive] = useState<boolean>(initialMode === "live");
   const [targetAll, setTargetAll] = useState<boolean>(true);
   const [selectedPlayerIds, setSelectedPlayerIds] = useState<string[]>([]);
+  const [pausedPlayerIds, setPausedPlayerIds] = useState<string[]>([]);
+  const pausedPlayerIdsRef = useRef<string[]>([]);
+  useEffect(() => {
+    pausedPlayerIdsRef.current = pausedPlayerIds;
+  }, [pausedPlayerIds]);
   const [confirmDeleteChapterId, setConfirmDeleteChapterId] = useState<string | null>(null);
   const [confirmDeleteSlideId, setConfirmDeleteSlideId] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -439,16 +448,30 @@ export function SlideshowModal() {
   useEffect(() => {
     let mounted = true;
     const boot = async () => {
-      const [r, pid, players, sceneItems] = await Promise.all([
+      const [r, pid, players, sceneItems, roomMeta] = await Promise.all([
         OBR.player.getRole(),
         OBR.player.getId(),
         OBR.party.getPlayers(),
         OBR.scene.items.getItems(),
+        OBR.room.getMetadata(),
       ]);
       if (!mounted) return;
       setRole(r);
       setMyPlayerId(pid);
       setPartyPlayers(players);
+
+      if (r === "GM") {
+        OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
+      }
+      const beacon = parseLiveTheaterBeacon(roomMeta);
+      if (beacon && beacon.mode === "slideshow" && beacon.active) {
+        setPausedPlayerIds(beacon.pausedPlayerIds || []);
+        if (r === "GM") {
+          const isAll = beacon.targetPlayerIds.includes("ALL");
+          setTargetAll(isAll);
+          if (!isAll) setSelectedPlayerIds(beacon.targetPlayerIds);
+        }
+      }
 
       const portraits: ScenePortraitOption[] = [];
       for (const item of sceneItems) {
@@ -483,6 +506,15 @@ export function SlideshowModal() {
           setViewMode("theater");
           setIsLiveBroadcasting(r === "GM");
           setIsPlayerLockedLive(r === "PLAYER");
+        } else if (r === "GM" && beacon && beacon.mode === "slideshow" && beacon.chapterId) {
+          const matched = visibleLoaded.find((c) => c.id === beacon.chapterId);
+          if (matched) {
+            setLiveChapter(matched);
+            setActiveSlideIdx(beacon.slideIndex || 0);
+            setViewMode("theater");
+            setIsLiveBroadcasting(true);
+            setIsPlayerLockedLive(false);
+          }
         } else if (r === "PLAYER") {
           setViewMode("theater");
           setIsPlayerLockedLive(true);
@@ -503,6 +535,14 @@ export function SlideshowModal() {
     boot();
 
     const unsubParty = OBR.party.onChange((players) => setPartyPlayers(players));
+    const unsubRoom = OBR.room.onMetadataChange((meta) => {
+      const b = parseLiveTheaterBeacon(meta);
+      if (b && b.mode === "slideshow" && b.active) {
+        setPausedPlayerIds(b.pausedPlayerIds || []);
+      } else {
+        setPausedPlayerIds([]);
+      }
+    });
     const unsubBroadcast = subscribeSlideshowBroadcast((payload) => {
       if (!payload || !payload.type) return;
       if (payload.type === "SLIDESHOW_SYNC_LIBRARY" && Array.isArray(payload.chapters)) {
@@ -541,6 +581,7 @@ export function SlideshowModal() {
     return () => {
       mounted = false;
       unsubParty();
+      unsubRoom();
       unsubBroadcast();
     };
   }, [initialMode]);
@@ -1125,6 +1166,7 @@ export function SlideshowModal() {
         active: true,
         mode: "slideshow",
         targetPlayerIds: targets,
+        pausedPlayerIds: [],
         chapterId: chapter.id,
         slideIndex: 0,
         updatedAt: Date.now(),
@@ -1140,6 +1182,7 @@ export function SlideshowModal() {
       setLiveChapter(chapter);
       setActiveSlideIdx(0);
       setIsLiveBroadcasting(true);
+      setPausedPlayerIds([]);
       setDrawerOpen(false);
       setViewMode("theater");
     } finally {
@@ -1173,6 +1216,7 @@ export function SlideshowModal() {
         active: true,
         mode: "slideshow",
         targetPlayerIds: targets,
+        pausedPlayerIds: pausedPlayerIdsRef.current,
         chapterId: ch.id,
         slideIndex: safeIdx,
         updatedAt: Date.now(),
@@ -1193,8 +1237,10 @@ export function SlideshowModal() {
   const handleEndLiveForAll = async () => {
     playClickSound();
     setIsLiveBroadcasting(false);
+    setPausedPlayerIds([]);
     setDrawerOpen(false);
     saveLiveSession(null);
+    OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
     await setLiveTheaterBeacon(null);
     await sendSlideshowBroadcast({
       type: "SLIDESHOW_CLOSE",
@@ -1202,6 +1248,63 @@ export function SlideshowModal() {
     });
     if (role === "GM") setViewMode("workshop");
     else OBR.modal.close(SLIDESHOW_MODAL_ID);
+  };
+
+  // Let GM temporarily step out while keeping players locked in slideshow broadcast
+  const handleTemporaryLeaveSlideshow = async () => {
+    if (role !== "GM" || !isLiveBroadcasting || !liveChapter) return;
+    playClickSound();
+    const targets = targetAll ? ["ALL"] : selectedPlayerIds;
+    saveLiveSession({
+      chapter: liveChapter,
+      slideIndex: activeSlideIdx,
+      targetPlayerIds: targets,
+      presenterId: myPlayerId,
+    });
+    await openTheaterReturnBar("gm", "slideshow");
+    OBR.modal.close(SLIDESHOW_MODAL_ID).catch(() => {});
+  };
+
+  const handleTogglePauseSlidePlayer = async (playerId: string, playerName: string) => {
+    if (!isLiveBroadcasting || !liveChapter) return;
+    playClickSound();
+    const cur = pausedPlayerIdsRef.current;
+    let nextPaused: string[];
+    if (cur.includes("ALL")) {
+      nextPaused = partyPlayers.map((p) => p.id).filter((id) => id !== playerId);
+    } else if (cur.includes(playerId)) {
+      nextPaused = cur.filter((id) => id !== playerId);
+    } else {
+      nextPaused = [...cur, playerId];
+    }
+    setPausedPlayerIds(nextPaused);
+    await setLiveTheaterBeacon({
+      active: true,
+      mode: "slideshow",
+      targetPlayerIds: targetAll ? ["ALL"] : selectedPlayerIds,
+      pausedPlayerIds: nextPaused,
+      chapterId: liveChapter.id,
+      slideIndex: activeSlideIdx,
+      updatedAt: Date.now(),
+    });
+    showToast(nextPaused.includes(playerId) ? `已暫時放行 ${playerName}` : `已召回 ${playerName}`);
+  };
+
+  const handleSetPauseAllSlidePlayers = async (pauseAll: boolean) => {
+    if (!isLiveBroadcasting || !liveChapter) return;
+    playClickSound();
+    const nextPaused = pauseAll ? ["ALL"] : [];
+    setPausedPlayerIds(nextPaused);
+    await setLiveTheaterBeacon({
+      active: true,
+      mode: "slideshow",
+      targetPlayerIds: targetAll ? ["ALL"] : selectedPlayerIds,
+      pausedPlayerIds: nextPaused,
+      chapterId: liveChapter.id,
+      slideIndex: activeSlideIdx,
+      updatedAt: Date.now(),
+    });
+    showToast(pauseAll ? "已暫時放行全體玩家" : "已召回全體玩家");
   };
 
   useEffect(() => {
@@ -1264,7 +1367,7 @@ export function SlideshowModal() {
               background: "linear-gradient(to bottom, rgba(8,10,18,0.82) 0%, rgba(8,10,18,0) 100%)",
             }}
           >
-            <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0 }}>
+            <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0, flexShrink: 0 }}>
               <Typography sx={{ fontSize: 13, fontWeight: 900, color: "rgba(255,255,255,0.9)", textShadow: "0 2px 6px rgba(0,0,0,0.8)" }} noWrap>
                 {viewingChapter?.title || "劇情回顧"}
               </Typography>
@@ -1273,7 +1376,84 @@ export function SlideshowModal() {
               )}
             </Stack>
 
-            <Stack direction="row" alignItems="center" spacing={0.85}>
+            {role === "GM" && isLiveBroadcasting && (
+              <Stack direction="row" alignItems="center" spacing={0.6} sx={{ flex: 1, minWidth: 0, px: 1.5 }}>
+                <Typography sx={{ fontSize: 10.5, fontWeight: "bold", color: "rgba(255,255,255,0.7)", flexShrink: 0 }}>
+                  點名放行：
+                </Typography>
+                <Box
+                  onWheel={(e) => {
+                    if (e.deltaY !== 0) {
+                      e.currentTarget.scrollLeft += e.deltaY;
+                    }
+                  }}
+                  sx={{
+                    flex: 1,
+                    minWidth: 0,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 0.45,
+                    overflowX: "auto",
+                    overflowY: "hidden",
+                    py: 0.35,
+                    scrollbarWidth: "thin",
+                    scrollbarColor: "rgba(187,153,255,0.55) rgba(255,255,255,0.08)",
+                    "&::-webkit-scrollbar": { height: 5 },
+                    "&::-webkit-scrollbar-track": { bgcolor: "rgba(255,255,255,0.08)", borderRadius: 99 },
+                    "&::-webkit-scrollbar-thumb": {
+                      bgcolor: "rgba(187,153,255,0.5)",
+                      borderRadius: 99,
+                      "&:hover": { bgcolor: "#bb99ff" },
+                    },
+                  }}
+                >
+                  {partyPlayers.map((p) => {
+                    const isTargeted = targetAll || selectedPlayerIds.includes(p.id);
+                    if (!isTargeted) return null;
+                    const isPaused = pausedPlayerIds.includes("ALL") || pausedPlayerIds.includes(p.id);
+                    return (
+                      <Chip
+                        key={p.id}
+                        size="small"
+                        label={isPaused ? `${p.name}・暫離` : `${p.name}・觀影`}
+                        onClick={() => handleTogglePauseSlidePlayer(p.id, p.name)}
+                        sx={{
+                          height: 22,
+                          fontSize: 10,
+                          fontWeight: "bold",
+                          flexShrink: 0,
+                          bgcolor: isPaused ? "rgba(251,191,36,0.28)" : "rgba(52,211,153,0.22)",
+                          color: isPaused ? "#fbbf24" : "#34d399",
+                          border: `1px solid ${isPaused ? "#fbbf24" : "rgba(52,211,153,0.48)"}`,
+                        }}
+                      />
+                    );
+                  })}
+                </Box>
+                {partyPlayers.length > 0 && (
+                  <Button
+                    size="small"
+                    onClick={() => handleSetPauseAllSlidePlayers(!pausedPlayerIds.includes("ALL"))}
+                    sx={{
+                      minWidth: 0,
+                      px: 1.05,
+                      py: 0.18,
+                      borderRadius: 99,
+                      fontSize: 10,
+                      fontWeight: 900,
+                      flexShrink: 0,
+                      whiteSpace: "nowrap",
+                      bgcolor: pausedPlayerIds.length > 0 ? "rgba(187,153,255,0.25)" : "rgba(255,255,255,0.1)",
+                      color: pausedPlayerIds.length > 0 ? "#e9d5ff" : "rgba(255,255,255,0.75)",
+                    }}
+                  >
+                    {pausedPlayerIds.length > 0 ? "召回全員" : "全員暫離"}
+                  </Button>
+                )}
+              </Stack>
+            )}
+
+            <Stack direction="row" alignItems="center" spacing={0.85} sx={{ flexShrink: 0 }}>
               {viewingChapter && viewingChapter.slides.length > 1 && (
                 <Button
                   size="small"
@@ -1380,9 +1560,30 @@ export function SlideshowModal() {
               )}
 
               {role === "GM" && isLiveBroadcasting && (
-                <Button size="small" onClick={handleEndLiveForAll} sx={{ borderRadius: 99, px: 1.75, py: 0.35, fontSize: 11, fontWeight: "bold", bgcolor: "rgba(244,63,94,0.85)", color: "white", "&:hover": { bgcolor: "#e11d48" } }}>
-                  結束播映
-                </Button>
+                <>
+                  <Button
+                    size="small"
+                    startIcon={<ExitToAppRoundedIcon sx={{ fontSize: 14 }} />}
+                    onClick={handleTemporaryLeaveSlideshow}
+                    sx={{
+                      borderRadius: 99,
+                      px: 1.4,
+                      py: 0.35,
+                      fontSize: 11,
+                      fontWeight: 900,
+                      whiteSpace: "nowrap",
+                      bgcolor: "rgba(251,191,36,0.24)",
+                      color: "#fbbf24",
+                      border: "1px solid rgba(251,191,36,0.48)",
+                      "&:hover": { bgcolor: "rgba(251,191,36,0.36)" },
+                    }}
+                  >
+                    暫離
+                  </Button>
+                  <Button size="small" onClick={handleEndLiveForAll} sx={{ borderRadius: 99, px: 1.75, py: 0.35, fontSize: 11, fontWeight: "bold", whiteSpace: "nowrap", bgcolor: "rgba(244,63,94,0.85)", color: "white", "&:hover": { bgcolor: "#e11d48" } }}>
+                    結束播映
+                  </Button>
+                </>
               )}
 
               {role === "GM" && !isLiveBroadcasting && (
@@ -1399,13 +1600,22 @@ export function SlideshowModal() {
                 </Button>
               )}
 
-              <IconButton size="small" onClick={() => OBR.modal.close(SLIDESHOW_MODAL_ID)} sx={{ bgcolor: "rgba(0,0,0,0.55)", color: "white", border: "1px solid rgba(255,255,255,0.18)", "&:hover": { bgcolor: "#ef4444" } }}>
+              <IconButton
+                size="small"
+                onClick={() => {
+                  if (role === "GM" && isLiveBroadcasting) {
+                    handleEndLiveForAll().then(() => OBR.modal.close(SLIDESHOW_MODAL_ID).catch(() => {}));
+                  } else {
+                    OBR.modal.close(SLIDESHOW_MODAL_ID);
+                  }
+                }}
+                sx={{ bgcolor: "rgba(0,0,0,0.55)", color: "white", border: "1px solid rgba(255,255,255,0.18)", "&:hover": { bgcolor: "#ef4444" } }}
+              >
                 <CloseIcon fontSize="small" />
               </IconButton>
             </Stack>
           </Stack>
         )}
-
         {/* Edge navigation arrows */}
         {canNavigate && viewingChapter && viewingChapter.slides.length > 1 && (
           <>

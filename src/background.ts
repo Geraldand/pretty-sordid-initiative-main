@@ -24,6 +24,7 @@ import {
   parseLiveTheaterBeacon,
   setLiveTheaterBeacon,
   openAdaptiveTheaterModal,
+  openTheaterReturnBar,
 } from "./helpers/slideshowStore";
 import { playSwitchSound, playTurnSound, playHealingSound } from "./helpers/sound";
 const ROOM_BOOT_ID_KEY = "pretty-sordid-initiative/room-boot-id";
@@ -89,17 +90,7 @@ function isStrictlyLockedForMe(beacon: LiveTheaterBeacon | null): boolean {
 }
 
 function openReturnBarPopover() {
-  OBR.popover
-    .open({
-      id: THEATER_RETURN_BAR_ID,
-      url: "/src/action/action.html?returnbar=true",
-      height: 60,
-      width: 340,
-      disableClickAway: true,
-      anchorOrigin: { horizontal: "CENTER", vertical: "TOP" },
-      transformOrigin: { horizontal: "CENTER", vertical: "TOP" },
-    })
-    .catch(() => {});
+  openTheaterReturnBar("player").catch(() => {});
 }
 
 async function openLockedTheaterForBeacon(beacon: LiveTheaterBeacon): Promise<void> {
@@ -223,6 +214,9 @@ OBR.onReady(() => {
 
   const applyTheaterBeacon = async (roomMeta: Record<string, any>) => {
     const nextBeacon = parseLiveTheaterBeacon(roomMeta);
+    if (currentRole === "GM" && !nextBeacon) {
+      OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
+    }
     const wasTargeted = isBeaconTargetedAtMe(activeBeacon);
     const wasLocked = isStrictlyLockedForMe(activeBeacon);
     activeBeacon = nextBeacon;

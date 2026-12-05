@@ -11,6 +11,7 @@ import {
   Slider,
   useTheme,
 } from "@mui/material";
+import ExitToAppRoundedIcon from "@mui/icons-material/ExitToAppRounded";
 import CloseIcon from "@mui/icons-material/Close";
 import CastConnectedRoundedIcon from "@mui/icons-material/CastConnectedRounded";
 import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
@@ -96,16 +97,23 @@ import {
   saveCustomMapPresetsToIDB,
   sendSlideshowBroadcast,
   subscribeSlideshowBroadcast,
+  THEATER_RETURN_BAR_ID,
+  openTheaterReturnBar,
+  saveMapTheaterGmResume,
+  loadMapTheaterGmResume,
 } from "../helpers/slideshowStore";
 import {
   EmbersBridgeSpellEntry,
   EmbersCatalogData,
+  EmbersVisualSpawnPacket,
   fetchEmbersCatalog,
   castEmbersSpell,
   clearEmbersRunningSpells,
   isEmbersVisualItem,
   extractTokenEmbersSpells,
+  subscribeEmbersVisualSpawns,
 } from "../helpers/embersSpellBridge";
+import { EmbersSpellThumb } from "../components/EmbersCutsceneEffects";
 import { extractCharacterSnapshot } from "../helpers/characterSheetBridge";
 import {
   MapCutsceneStage,
@@ -662,7 +670,33 @@ export function MapTheaterModal() {
   const [spellSourceChoice, setSpellSourceChoice] = useState<string>("__SELECTED__");
   const [spellTargetChoice, setSpellTargetChoice] = useState<string>("__PREV__");
   const [sceneEmbersItems, setSceneEmbersItems] = useState<ObrImage[]>([]);
-  const [localEmbersItems, setLocalEmbersItems] = useState<ObrImage[]>([]);
+  const [embersSpawns, setEmbersSpawns] = useState<EmbersVisualSpawnPacket[]>([]);
+  const seenEmbersSpawnIdsRef = useRef<Set<string>>(new Set());
+
+  const enqueueEmbersSpawn = useCallback((packet: EmbersVisualSpawnPacket, forwardToPlayers: boolean) => {
+    if (!packet?.spawnId) return;
+    if (seenEmbersSpawnIdsRef.current.has(packet.spawnId)) return;
+    seenEmbersSpawnIdsRef.current.add(packet.spawnId);
+    if (seenEmbersSpawnIdsRef.current.size > 160) {
+      const oldest = seenEmbersSpawnIdsRef.current.values().next().value;
+      if (oldest) seenEmbersSpawnIdsRef.current.delete(oldest);
+    }
+
+    setEmbersSpawns((prev) => [...prev, packet]);
+
+    // Forward spawn packet to locked broadcast viewers so players see complete animations too
+    if (forwardToPlayers && roleRef.current === "GM" && isLiveRef.current) {
+      sendSlideshowBroadcast({
+        type: "MAP_THEATER_EMBERS_SPAWN",
+        spawn: packet,
+        targetPlayerIds: targetsRef.current,
+      }).catch(() => {});
+    }
+  }, []);
+
+  const handleEmbersSpawnComplete = useCallback((spawnId: string) => {
+    setEmbersSpawns((prev) => prev.filter((item) => item.spawnId !== spawnId));
+  }, []);
   const [beatSpellDrafts, setBeatSpellDrafts] = useState<MapSpellCue[]>([]);
 
   // Scripts, drag reorder, script-level defaults, and per-beat layered delays
@@ -1015,7 +1049,7 @@ export function MapTheaterModal() {
     return { x: 0, y: 0, viewWidth: 1500 };
   };
 
-  // Boot scene items, local Embers items, catalog, initial snapshot, scripts, and broadcast listeners
+  // Boot scene items, Embers visual spawns, catalog, initial snapshot, scripts, and broadcast listeners
   useEffect(() => {
     let mounted = true;
     const filterVisualImages = (items: Item[]): ObrImage[] => {
@@ -1042,7 +1076,6 @@ export function MapTheaterModal() {
         players,
         dpi,
         items,
-        localItems,
         loadedScripts,
         loadedCustomPresets,
         roomMeta,
@@ -1052,7 +1085,6 @@ export function MapTheaterModal() {
         OBR.party.getPlayers(),
         OBR.scene.grid.getDpi().catch(() => 150),
         OBR.scene.items.getItems(),
-        OBR.scene.local.getItems().catch(() => [] as Item[]),
         loadMapScriptsFromIDB(),
         loadCustomMapPresetsFromIDB(),
         OBR.room.getMetadata(),
@@ -1065,25 +1097,38 @@ export function MapTheaterModal() {
       const visualImages = filterVisualImages(items);
       setSceneItems(visualImages);
       setSceneEmbersItems(items.filter(isEmbersVisualItem));
-      setLocalEmbersItems(localItems.filter(isEmbersVisualItem));
 
       const beacon = parseLiveTheaterBeacon(roomMeta);
-      if (beacon && beacon.mode === "map" && beacon.active) {
+      const isActiveMapBeacon = Boolean(beacon && beacon.mode === "map" && beacon.active);
+      if (isActiveMapBeacon && beacon) {
         setPausedPlayerIds(beacon.pausedPlayerIds || []);
-        if (r === "GM") setIsLiveBroadcasting(true);
+        if (r === "GM") {
+          setIsLiveBroadcasting(true);
+          const isAll = beacon.targetPlayerIds.includes("ALL");
+          setTargetAll(isAll);
+          if (!isAll) setSelectedPlayerIds(beacon.targetPlayerIds);
+        }
       }
 
       if (r === "GM") {
-        // Capture pre-cutscene battlefield positions once on studio open
-        initialSnapshotRef.current = visualImages
-          .filter((it) => it.layer === "CHARACTER" || it.layer === "MOUNT" || it.layer === "PROP")
-          .map((it) => ({
-            id: it.id,
-            x: it.position.x,
-            y: it.position.y,
-            visible: it.visible,
-          }));
-        setHasInitialSnapshot(initialSnapshotRef.current.length > 0);
+        OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
+        const gmResume = isActiveMapBeacon ? loadMapTheaterGmResume() : null;
+
+        if (gmResume && Array.isArray(gmResume.initialSnapshot) && gmResume.initialSnapshot.length > 0) {
+          initialSnapshotRef.current = gmResume.initialSnapshot;
+          setHasInitialSnapshot(true);
+        } else {
+          // Capture pre-cutscene battlefield positions once on studio open
+          initialSnapshotRef.current = visualImages
+            .filter((it) => it.layer === "CHARACTER" || it.layer === "MOUNT" || it.layer === "PROP")
+            .map((it) => ({
+              id: it.id,
+              x: it.position.x,
+              y: it.position.y,
+              visible: it.visible,
+            }));
+          setHasInitialSnapshot(initialSnapshotRef.current.length > 0);
+        }
 
         setEmbersLoading(true);
         fetchEmbersCatalog().then((cat) => {
@@ -1094,7 +1139,18 @@ export function MapTheaterModal() {
 
         setScripts(loadedScripts);
         setCustomPresets(loadedCustomPresets);
-        if (loadedScripts.length > 0) setActiveScriptId(loadedScripts[0].id);
+        if (gmResume) {
+          setStudioMode(gmResume.studioMode);
+          if (gmResume.activeScriptId && loadedScripts.some((s) => s.id === gmResume.activeScriptId)) {
+            setActiveScriptId(gmResume.activeScriptId);
+            setActiveBeatIdx(gmResume.activeBeatIdx);
+          } else if (loadedScripts.length > 0) {
+            setActiveScriptId(loadedScripts[0].id);
+          }
+          saveMapTheaterGmResume(null);
+        } else if (loadedScripts.length > 0) {
+          setActiveScriptId(loadedScripts[0].id);
+        }
 
         const cached = loadMapTheaterCache();
         if (cached && cached.updatedAt > 0) {
@@ -1165,8 +1221,8 @@ export function MapTheaterModal() {
       });
     });
 
-    const unsubLocal = OBR.scene.local.onChange((items) => {
-      setLocalEmbersItems(items.filter(isEmbersVisualItem));
+    const unsubEmbersSpawns = subscribeEmbersVisualSpawns((packet) => {
+      enqueueEmbersSpawn(packet, true);
     });
 
     const unsubBroadcast = subscribeSlideshowBroadcast((payload) => {
@@ -1196,6 +1252,8 @@ export function MapTheaterModal() {
         });
       } else if (payload.type === "MAP_THEATER_IMPACT" && payload.impact) {
         setImpactEvent({ kind: payload.impact as SlideImpact, key: Date.now() });
+      } else if (payload.type === "MAP_THEATER_EMBERS_SPAWN" && payload.spawn) {
+        enqueueEmbersSpawn(payload.spawn as EmbersVisualSpawnPacket, false);
       } else if (payload.type === "MAP_THEATER_TOKEN_ACTION" && payload.tokenId) {
         setTokenActions((prev) => ({
           ...prev,
@@ -1249,7 +1307,7 @@ export function MapTheaterModal() {
       unsubParty();
       unsubRoom();
       unsubScene();
-      unsubLocal();
+      unsubEmbersSpawns();
       unsubBroadcast();
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
       cancelBeatTimers();
@@ -1257,7 +1315,7 @@ export function MapTheaterModal() {
       Object.values(revealTimersRef.current).forEach(clearTimeout);
       Object.values(glideCleanupTimersRef.current).forEach(clearTimeout);
     };
-  }, [cancelBeatTimers, setLocalTokenBubble, startLocalGlides, triggerLocalRevealRing]);
+  }, [cancelBeatTimers, enqueueEmbersSpawn, setLocalTokenBubble, startLocalGlides, triggerLocalRevealRing]);
 
   // =========================================================================
   // BROADCAST & PER-PLAYER TEMPORARY RELEASE
@@ -1296,12 +1354,32 @@ export function MapTheaterModal() {
     setIsAutoPlaying(false);
     setPausedPlayerIds([]);
     saveMapTheaterCache(null);
+    saveMapTheaterGmResume(null);
+    OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
     await setLiveTheaterBeacon(null);
     await sendSlideshowBroadcast({
       type: "MAP_THEATER_CLOSE",
       targetPlayerIds: targetsRef.current,
     });
     if (closeSelf) OBR.modal.close(MAP_THEATER_MODAL_ID).catch(() => {});
+  };
+
+  // Let GM temporarily step out to roll dice without ending the broadcast for players
+  const handleTemporaryLeave = async () => {
+    if (!isLiveBroadcasting) return;
+    playClickSound();
+    cancelBeatTimers();
+    setIsAutoPlaying(false);
+    const snapshot: MapTheaterState = { ...stateRef.current, updatedAt: Date.now() };
+    saveMapTheaterCache(snapshot, true);
+    saveMapTheaterGmResume({
+      studioMode,
+      activeScriptId,
+      activeBeatIdx,
+      initialSnapshot: initialSnapshotRef.current,
+    });
+    await openTheaterReturnBar("gm", "map");
+    OBR.modal.close(MAP_THEATER_MODAL_ID).catch(() => {});
   };
 
   const handleTogglePausePlayer = async (playerId: string, playerName: string) => {
@@ -1362,11 +1440,8 @@ export function MapTheaterModal() {
   };
 
   const embersVisualItems = useMemo(() => {
-    const merged = new Map<string, ObrImage>();
-    for (const it of sceneEmbersItems) merged.set(it.id, it);
-    for (const it of localEmbersItems) merged.set(it.id, it);
-    return Array.from(merged.values()).sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
-  }, [sceneEmbersItems, localEmbersItems]);
+    return [...sceneEmbersItems].sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
+  }, [sceneEmbersItems]);
 
   const tokenBoundSpells = useMemo(() => {
     if (!embersCatalog || !selectedTokenId) return [];
@@ -2849,6 +2924,8 @@ export function MapTheaterModal() {
             draftCues={{}}
             activeGlides={activeGlides}
             embersVisualItems={embersVisualItems}
+            embersSpawns={embersSpawns}
+            onEmbersSpawnComplete={handleEmbersSpawnComplete}
             pendingPositions={pendingPositions}
             tokenActions={tokenActions}
             tokenBubbles={tokenBubbles}
@@ -3019,46 +3096,80 @@ export function MapTheaterModal() {
           )}
         </Stack>
 
-        <Stack direction="row" alignItems="center" spacing={0.45} sx={{ flex: 1, minWidth: 0, overflowX: "auto", px: 0.5 }}>
+        <Stack direction="row" alignItems="center" spacing={0.65} sx={{ flex: 1, minWidth: 0, px: 0.5 }}>
           {isLiveBroadcasting && (
             <>
               <Typography sx={{ fontSize: 10.5, fontWeight: "bold", color: textMuted, flexShrink: 0 }}>
                 點名放行：
               </Typography>
-              {partyPlayers.map((p) => {
-                const isTargeted = targetAll || selectedPlayerIds.includes(p.id);
-                if (!isTargeted) return null;
-                const isPaused = pausedPlayerIds.includes("ALL") || pausedPlayerIds.includes(p.id);
-                return (
-                  <Chip
-                    key={p.id}
-                    size="small"
-                    label={isPaused ? `${p.name}・暫離` : `${p.name}・觀影`}
-                    onClick={() => handleTogglePausePlayer(p.id, p.name)}
-                    sx={{
-                      height: 22,
-                      fontSize: 10,
-                      fontWeight: "bold",
-                      flexShrink: 0,
-                      bgcolor: isPaused ? "rgba(251,191,36,0.28)" : "rgba(52,211,153,0.2)",
-                      color: isPaused ? "#fbbf24" : "#34d399",
-                      border: `1px solid ${isPaused ? "#fbbf24" : "rgba(52,211,153,0.45)"}`,
-                    }}
-                  />
-                );
-              })}
+
+              {/* Horizontally scrollable player chips with thin scrollbar */}
+              <Box
+                onWheel={(e) => {
+                  if (e.deltaY !== 0) {
+                    e.currentTarget.scrollLeft += e.deltaY;
+                  }
+                }}
+                sx={{
+                  flex: 1,
+                  minWidth: 0,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 0.45,
+                  overflowX: "auto",
+                  overflowY: "hidden",
+                  py: 0.4,
+                  scrollbarWidth: "thin",
+                  scrollbarColor: "rgba(187,153,255,0.55) rgba(255,255,255,0.06)",
+                  "&::-webkit-scrollbar": { height: 5 },
+                  "&::-webkit-scrollbar-track": {
+                    bgcolor: isDark ? "rgba(255,255,255,0.06)" : "rgba(15,23,42,0.08)",
+                    borderRadius: 99,
+                  },
+                  "&::-webkit-scrollbar-thumb": {
+                    bgcolor: "rgba(187,153,255,0.48)",
+                    borderRadius: 99,
+                    "&:hover": { bgcolor: "#bb99ff" },
+                  },
+                }}
+              >
+                {partyPlayers.map((p) => {
+                  const isTargeted = targetAll || selectedPlayerIds.includes(p.id);
+                  if (!isTargeted) return null;
+                  const isPaused = pausedPlayerIds.includes("ALL") || pausedPlayerIds.includes(p.id);
+                  return (
+                    <Chip
+                      key={p.id}
+                      size="small"
+                      label={isPaused ? `${p.name}・暫離` : `${p.name}・觀影`}
+                      onClick={() => handleTogglePausePlayer(p.id, p.name)}
+                      sx={{
+                        height: 22,
+                        fontSize: 10,
+                        fontWeight: "bold",
+                        flexShrink: 0,
+                        bgcolor: isPaused ? "rgba(251,191,36,0.28)" : "rgba(52,211,153,0.2)",
+                        color: isPaused ? "#fbbf24" : "#34d399",
+                        border: `1px solid ${isPaused ? "#fbbf24" : "rgba(52,211,153,0.45)"}`,
+                      }}
+                    />
+                  );
+                })}
+              </Box>
+
               {partyPlayers.length > 0 && (
                 <Button
                   size="small"
                   onClick={() => handleSetPauseAll(!pausedPlayerIds.includes("ALL"))}
                   sx={{
                     minWidth: 0,
-                    px: 1,
-                    py: 0.15,
+                    px: 1.05,
+                    py: 0.18,
                     borderRadius: 99,
                     fontSize: 10,
                     fontWeight: 900,
                     flexShrink: 0,
+                    whiteSpace: "nowrap",
                     bgcolor: pausedPlayerIds.length > 0 ? "rgba(187,153,255,0.22)" : "rgba(255,255,255,0.08)",
                     color: pausedPlayerIds.length > 0 ? "#bb99ff" : textMuted,
                   }}
@@ -3085,11 +3196,33 @@ export function MapTheaterModal() {
           </FloatingHoverCard>
 
           {isLiveBroadcasting ? (
-            <Button size="small" onClick={() => handleStopBroadcast(false)} sx={{ borderRadius: 99, px: 1.65, fontSize: 11, fontWeight: 900, bgcolor: "#e11d48", color: "white", "&:hover": { bgcolor: "#be123c" } }}>
-              結束廣播
-            </Button>
+            <>
+              <FloatingHoverCard content="暫時收起導演台去擲骰或查看角色卡，玩家端廣播會持續維持" cardWidth={195}>
+                <Button
+                  size="small"
+                  startIcon={<ExitToAppRoundedIcon sx={{ fontSize: 14 }} />}
+                  onClick={handleTemporaryLeave}
+                  sx={{
+                    borderRadius: 99,
+                    px: 1.4,
+                    fontSize: 11,
+                    fontWeight: 900,
+                    whiteSpace: "nowrap",
+                    bgcolor: "rgba(251,191,36,0.22)",
+                    color: "#fbbf24",
+                    border: "1px solid rgba(251,191,36,0.45)",
+                    "&:hover": { bgcolor: "rgba(251,191,36,0.34)" },
+                  }}
+                >
+                  暫離
+                </Button>
+              </FloatingHoverCard>
+              <Button size="small" onClick={() => handleStopBroadcast(false)} sx={{ borderRadius: 99, px: 1.65, fontSize: 11, fontWeight: 900, whiteSpace: "nowrap", bgcolor: "#e11d48", color: "white", "&:hover": { bgcolor: "#be123c" } }}>
+                結束廣播
+              </Button>
+            </>
           ) : (
-            <Button size="small" startIcon={<CastConnectedRoundedIcon sx={{ fontSize: 15 }} />} onClick={handleStartBroadcast} sx={{ borderRadius: 99, px: 1.65, fontSize: 11, fontWeight: 900, bgcolor: "#34d399", color: "#0f172a", "&:hover": { bgcolor: "#6ee7b7" } }}>
+            <Button size="small" startIcon={<CastConnectedRoundedIcon sx={{ fontSize: 15 }} />} onClick={handleStartBroadcast} sx={{ borderRadius: 99, px: 1.65, fontSize: 11, fontWeight: 900, whiteSpace: "nowrap", bgcolor: "#34d399", color: "#0f172a", "&:hover": { bgcolor: "#6ee7b7" } }}>
               開始廣播
             </Button>
           )}
@@ -3285,6 +3418,8 @@ export function MapTheaterModal() {
                 draftCues={draftCues}
                 activeGlides={activeGlides}
                 embersVisualItems={embersVisualItems}
+                embersSpawns={embersSpawns}
+                onEmbersSpawnComplete={handleEmbersSpawnComplete}
                 pendingPositions={pendingPositions}
                 tokenActions={tokenActions}
                 tokenBubbles={tokenBubbles}
@@ -3916,17 +4051,7 @@ export function MapTheaterModal() {
                                       },
                                     }}
                                   >
-                                    <img
-                                      src={sp.thumbnailUrl}
-                                      alt=""
-                                      style={{
-                                        width: 24,
-                                        height: 24,
-                                        objectFit: "contain",
-                                        borderRadius: 6,
-                                        flexShrink: 0,
-                                      }}
-                                    />
+                                    <EmbersSpellThumb url={sp.thumbnailUrl} />
                                     <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: textMain }} noWrap>
                                       {sp.name}
                                     </Typography>
@@ -3967,17 +4092,7 @@ export function MapTheaterModal() {
                             },
                           }}
                         >
-                          <img
-                            src={sp.thumbnailUrl}
-                            alt=""
-                            style={{
-                              width: 24,
-                              height: 24,
-                              objectFit: "contain",
-                              borderRadius: 6,
-                              flexShrink: 0,
-                            }}
-                          />
+                          <EmbersSpellThumb url={sp.thumbnailUrl} />
                           <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: textMain }} noWrap>
                             {sp.name}
                           </Typography>
@@ -4021,17 +4136,7 @@ export function MapTheaterModal() {
                             },
                           }}
                         >
-                          <img
-                            src={sp.thumbnailUrl}
-                            alt=""
-                            style={{
-                              width: 24,
-                              height: 24,
-                              objectFit: "contain",
-                              borderRadius: 6,
-                              flexShrink: 0,
-                            }}
-                          />
+                          <EmbersSpellThumb url={sp.thumbnailUrl} />
                           <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: textMain }} noWrap>
                             {sp.name}
                           </Typography>

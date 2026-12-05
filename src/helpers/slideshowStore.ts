@@ -8,6 +8,7 @@ export const LIVE_THEATER_META_KEY = getPluginId("liveTheaterBeacon");
 export const THEATER_LOCK_CHANNEL_NAME = "pretty-sordid-initiative/theater-lock";
 export const THEATER_RETURN_BAR_ID = getPluginId("theater-return-bar");
 const MAP_THEATER_CACHE_PREFIX = "pretty-sordid-initiative/map-theater-cache/";
+const MAP_THEATER_GM_RESUME_PREFIX = "pretty-sordid-initiative/map-theater-gm-resume/";
 const GM_CHAPTERS_PREFIX = "pretty-sordid-initiative/slides-gm/";
 const PLAYER_CHAPTERS_PREFIX = "pretty-sordid-initiative/slides-player/";
 const LIVE_SESSION_PREFIX = "pretty-sordid-initiative/slides-live/";
@@ -1353,9 +1354,60 @@ export async function openDirectorStudioModal(modalId: string, query: string): P
     fullScreen: false,
   });
 }
+
+// Open the unified top-center return bar popover for both players and GM
+export async function openTheaterReturnBar(
+  role: "gm" | "player" = "player",
+  mode?: "map" | "slideshow"
+): Promise<void> {
+  const query = new URLSearchParams({ returnbar: "true", role });
+  if (mode) query.set("mode", mode);
+
+  await OBR.popover.open({
+    id: THEATER_RETURN_BAR_ID,
+    url: `/src/action/action.html?${query.toString()}`,
+    height: 60,
+    width: 348,
+    disableClickAway: true,
+    anchorOrigin: { horizontal: "CENTER", vertical: "TOP" },
+    transformOrigin: { horizontal: "CENTER", vertical: "TOP" },
+  });
+}
+
+export interface MapTheaterGmResumeState {
+  studioMode: "live" | "script";
+  activeScriptId: string;
+  activeBeatIdx: number;
+  initialSnapshot: Array<{
+    id: string;
+    x: number;
+    y: number;
+    visible: boolean;
+  }>;
+}
+
+export function saveMapTheaterGmResume(state: MapTheaterGmResumeState | null): void {
+  const key = `${MAP_THEATER_GM_RESUME_PREFIX}${OBR.room.id}`;
+  try {
+    if (!state) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, JSON.stringify(state));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadMapTheaterGmResume(): MapTheaterGmResumeState | null {
+  try {
+    const raw = sessionStorage.getItem(`${MAP_THEATER_GM_RESUME_PREFIX}${OBR.room.id}`);
+    return raw ? (JSON.parse(raw) as MapTheaterGmResumeState) : null;
+  } catch {
+    return null;
+  }
+}
+
 let mapCacheWriteTimer: ReturnType<typeof setTimeout> | null = null;
 
-export function saveMapTheaterCache(state: MapTheaterState | null): void {
+export function saveMapTheaterCache(state: MapTheaterState | null, immediate = false): void {
   const key = `${MAP_THEATER_CACHE_PREFIX}${OBR.room.id}`;
   if (mapCacheWriteTimer) {
     clearTimeout(mapCacheWriteTimer);
@@ -1364,6 +1416,14 @@ export function saveMapTheaterCache(state: MapTheaterState | null): void {
   if (!state) {
     try {
       localStorage.removeItem(key);
+    } catch {
+      // Ignore storage errors
+    }
+    return;
+  }
+  if (immediate) {
+    try {
+      localStorage.setItem(key, JSON.stringify(state));
     } catch {
       // Ignore storage errors
     }

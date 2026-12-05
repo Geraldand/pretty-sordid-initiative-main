@@ -1,3 +1,4 @@
+// src/helpers/embersSpellBridge.ts
 import OBR, { Image as ObrImage, Item, isImage } from "@owlbear-rodeo/sdk";
 import { MapSpellTarget } from "./slideshowStore";
 
@@ -31,13 +32,77 @@ export interface EmbersCatalogData {
   assetLocation: string;
 }
 
-// Check whether an OBR scene or local item is an active Embers visual effect
+export interface EmbersVisualMotionConfig {
+  mode?: "none" | "linear" | "arc" | "boomerang" | "orbit";
+  arcHeight?: number;
+  orbitRadius?: number;
+  orbitTurns?: number;
+  spinSpeed?: number;
+  scaleMode?: "none" | "pop_in" | "shrink_out" | "pulse" | "expand" | "custom_ramp";
+  startScale?: number;
+  endScale?: number;
+  shakeIntensity?: number;
+  orientToPath?: boolean;
+  reverse?: boolean;
+  easing?: "LINEAR" | "EASE_IN" | "EASE_OUT" | "EASE_IN_OUT";
+}
+
+export interface EmbersVisualSpawnItem {
+  id: string;
+  url: string;
+  mime: string;
+  width: number;
+  height: number;
+  dpi: number;
+  offsetX: number;
+  offsetY: number;
+  x: number;
+  y: number;
+  rotation: number;
+  scaleX: number;
+  scaleY: number;
+  zIndex: number;
+}
+
+export interface EmbersVisualSpawnPacket {
+  spawnId: string;
+  durationMs: number;
+  dpi: number;
+  motion?: EmbersVisualMotionConfig;
+  pathSource?: { x: number; y: number };
+  pathDestination?: { x: number; y: number };
+  items: EmbersVisualSpawnItem[];
+}
+
+// Check whether an OBR scene item is a persistent Embers visual effect
 export function isEmbersVisualItem(item: Item): item is ObrImage {
   if (!isImage(item)) return false;
   if (item.id.startsWith("embers-copy-")) return false;
   const meta = (item.metadata || {}) as Record<string, unknown>;
   if (meta[EMBERS_TARGET_HIGHLIGHT_KEY] !== undefined) return false;
   return meta[EMBERS_EFFECT_META_KEY] !== undefined || meta[EMBERS_SPELL_META_KEY] !== undefined;
+}
+
+// Subscribe to timed visual effect spawn packets pushed by Embers on this client
+export function subscribeEmbersVisualSpawns(
+  onSpawn: (packet: EmbersVisualSpawnPacket) => void
+): () => void {
+  return OBR.broadcast.onMessage(EMBERS_THEATER_BRIDGE_CHANNEL, (msg) => {
+    const data = msg.data as Record<string, any> | undefined;
+    if (!data || data.type !== "EFFECT_VISUAL_SPAWN") return;
+    if (typeof data.spawnId !== "string" || !Array.isArray(data.items) || data.items.length === 0) {
+      return;
+    }
+    onSpawn({
+      spawnId: data.spawnId,
+      durationMs: Math.max(150, Number(data.durationMs) || 1500),
+      dpi: Number(data.dpi) || 150,
+      motion: data.motion,
+      pathSource: data.pathSource,
+      pathDestination: data.pathDestination,
+      items: data.items,
+    });
+  });
 }
 
 // Fetch live spellbook groups and all built-in/custom spells directly from Embers
