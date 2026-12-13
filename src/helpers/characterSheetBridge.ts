@@ -60,6 +60,127 @@ function getProfBonus(level: number): number {
   return Math.ceil(safeLvl / 4) + 1;
 }
 
+const MAX_SAFE_SHEET_ENTRY_BYTES = 11000;
+const utf8Encoder = new TextEncoder();
+
+interface SheetChunkMarker {
+  __chunked: true;
+  count: number;
+  id?: string;
+}
+
+function getUtf8ByteLength(str: string): number {
+  return utf8Encoder.encode(str).length;
+}
+
+function isSheetChunkMarker(value: unknown): value is SheetChunkMarker {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>).__chunked === true &&
+    typeof (value as Record<string, unknown>).count === "number"
+  );
+}
+
+// Split a serialized string into UTF-8 byte-safe chunks without breaking surrogate pairs
+function splitStringByUtf8Bytes(str: string, maxBytes: number): string[] {
+  if (getUtf8ByteLength(str) <= maxBytes) return [str];
+  const chunks: string[] = [];
+  let offset = 0;
+  const approxChars = Math.max(256, Math.floor(maxBytes / 3));
+
+  while (offset < str.length) {
+    let end = Math.min(str.length, offset + approxChars);
+    if (end < str.length) {
+      const code = str.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+
+    let slice = str.slice(offset, end);
+    while (getUtf8ByteLength(slice) > maxBytes && end > offset + 1) {
+      end = offset + Math.max(1, Math.floor((end - offset) * 0.75));
+      if (end < str.length) {
+        const code = str.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+      }
+      slice = str.slice(offset, end);
+    }
+
+    chunks.push(slice);
+    offset = end;
+  }
+
+  return chunks;
+}
+
+function clearSheetChunkParts(metadata: Record<string, any>, baseKey: string): void {
+  const partPrefix = `${baseKey}_p`;
+  for (const key of Object.keys(metadata)) {
+    if (key.startsWith(partPrefix) && /^\d+$/.test(key.slice(partPrefix.length))) {
+      delete metadata[key];
+    }
+  }
+}
+
+function readChunkedSheetValue<T = any>(
+  metadata: Record<string, any> | undefined,
+  baseKey: string
+): T | undefined {
+  if (!metadata || typeof metadata !== "object") return undefined;
+  const raw = metadata[baseKey];
+  if (raw === undefined) return undefined;
+  if (!isSheetChunkMarker(raw)) return raw as T;
+
+  const parts: string[] = [];
+  for (let i = 0; i < raw.count; i++) {
+    const part = metadata[`${baseKey}_p${i}`];
+    if (typeof part !== "string") return undefined;
+    parts.push(part);
+  }
+  try {
+    return JSON.parse(parts.join("")) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeChunkedSheetValue(
+  metadata: Record<string, any>,
+  baseKey: string,
+  value: unknown,
+  maxBytes = MAX_SAFE_SHEET_ENTRY_BYTES
+): void {
+  clearSheetChunkParts(metadata, baseKey);
+  if (value === undefined) {
+    delete metadata[baseKey];
+    return;
+  }
+
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    delete metadata[baseKey];
+    return;
+  }
+
+  if (getUtf8ByteLength(serialized) <= maxBytes) {
+    metadata[baseKey] = value;
+    return;
+  }
+
+  const chunks = splitStringByUtf8Bytes(serialized, maxBytes);
+  const marker: SheetChunkMarker = {
+    __chunked: true,
+    count: chunks.length,
+    ...(typeof value === "object" && value !== null && typeof (value as any).id === "string"
+      ? { id: (value as any).id }
+      : {}),
+  };
+  metadata[baseKey] = marker;
+  chunks.forEach((chunk, idx) => {
+    metadata[`${baseKey}_p${idx}`] = chunk;
+  });
+}
+
 function readSheetArray(metadata: Record<string, any>, baseKey: string): any[] {
   const rawArr = Array.isArray(metadata[baseKey]) ? (metadata[baseKey] as any[]) : [];
   const seen = new Set<string>();
@@ -67,7 +188,7 @@ function readSheetArray(metadata: Record<string, any>, baseKey: string): any[] {
   for (const entry of rawArr) {
     if (!entry || !entry.id || seen.has(entry.id)) continue;
     seen.add(entry.id);
-    const flat = metadata[`${baseKey}_${entry.id}`];
+    const flat = readChunkedSheetValue<Record<string, any>>(metadata, `${baseKey}_${entry.id}`);
     merged.push(flat ? { ...entry, ...flat } : entry);
   }
   return merged;
@@ -323,7 +444,7 @@ export async function clearCharacterConcentration(tokenId: string): Promise<numb
       if (updated.activeCastLevel !== undefined && !updated.isConcentrating && !updated.isBuffActive) {
         delete updated.activeCastLevel;
       }
-      meta[`${SHEET_SPELLS_ID}_${updated.id}`] = updated;
+      writeChunkedSheetValue(meta, `${SHEET_SPELLS_ID}_${updated.id}`, updated);
       stubs.push({ id: updated.id });
     }
     meta[SHEET_SPELLS_ID] = stubs;
@@ -429,23 +550,31 @@ export async function executePartyRest(
           delete meta.formImageBackup;
         }
 
-        // Restore spell slots on long rest
-        const slots = meta[SHEET_SLOTS_ID] || item.metadata[SHEET_SLOTS_ID];
+        // Restore spell slots on long rest without duplicating them into the main metadata key
+        const slots = item.metadata[SHEET_SLOTS_ID] || meta[SHEET_SLOTS_ID];
         if (slots && typeof slots === "object") {
           const resetSlots: Record<string, any> = {};
           for (const [lvlKey, slotObj] of Object.entries(slots)) {
             if (slotObj && typeof slotObj === "object") {
-              resetSlots[lvlKey] = { ...(slotObj as any), current: (slotObj as any).max ?? 0, used: 0 };
+              const restored = { ...(slotObj as any), current: (slotObj as any).max ?? 0, used: 0 };
+              resetSlots[lvlKey] = restored;
+              if (item.metadata[`${SHEET_SLOTS_ID}_${lvlKey}`] !== undefined) {
+                item.metadata[`${SHEET_SLOTS_ID}_${lvlKey}`] = restored;
+              }
             }
           }
-          meta[SHEET_SLOTS_ID] = resetSlots;
-          if (item.metadata[SHEET_SLOTS_ID]) item.metadata[SHEET_SLOTS_ID] = resetSlots;
+          if (item.metadata[SHEET_SLOTS_ID] !== undefined) {
+            item.metadata[SHEET_SLOTS_ID] = resetSlots;
+            if (meta[SHEET_SLOTS_ID] !== undefined) delete meta[SHEET_SLOTS_ID];
+          } else {
+            meta[SHEET_SLOTS_ID] = resetSlots;
+          }
         }
       }
 
       item.metadata[SHEET_META_ID] = meta;
 
-      // Reset action rest charges while keeping array key as lightweight id stubs
+      // Reset action rest charges while preserving chunked entries safely under 16KB
       const rawActions = Array.isArray(item.metadata[SHEET_ACTIONS_ID])
         ? [...(item.metadata[SHEET_ACTIONS_ID] as any[])]
         : [];
@@ -453,7 +582,9 @@ export async function executePartyRest(
       for (const entry of rawActions) {
         if (!entry || !entry.id) continue;
         actionStubs.push({ id: entry.id });
-        const merged = (item.metadata[`${SHEET_ACTIONS_ID}_${entry.id}`] as any) || entry;
+        const flatKey = `${SHEET_ACTIONS_ID}_${entry.id}`;
+        const flatVal = readChunkedSheetValue<Record<string, any>>(item.metadata, flatKey);
+        const merged = flatVal ? { ...entry, ...flatVal } : entry;
         let changed = false;
         const updated = { ...merged };
 
@@ -479,12 +610,12 @@ export async function executePartyRest(
         }
 
         if (changed) {
-          item.metadata[`${SHEET_ACTIONS_ID}_${updated.id}`] = updated;
+          writeChunkedSheetValue(item.metadata, flatKey, updated);
         }
       }
       item.metadata[SHEET_ACTIONS_ID] = actionStubs;
 
-      // Reset custom trackers while keeping array key as lightweight id stubs
+      // Reset custom trackers while preserving chunked entries safely under 16KB
       const rawTrackers = Array.isArray(item.metadata[SHEET_TRACKERS_ID])
         ? [...(item.metadata[SHEET_TRACKERS_ID] as any[])]
         : [];
@@ -492,13 +623,15 @@ export async function executePartyRest(
       for (const entry of rawTrackers) {
         if (!entry || !entry.id) continue;
         trackerStubs.push({ id: entry.id });
-        const merged = (item.metadata[`${SHEET_TRACKERS_ID}_${entry.id}`] as any) || entry;
+        const flatKey = `${SHEET_TRACKERS_ID}_${entry.id}`;
+        const flatVal = readChunkedSheetValue<Record<string, any>>(item.metadata, flatKey);
+        const merged = flatVal ? { ...entry, ...flatVal } : entry;
         const shouldReset =
           (restKind === "long" && (merged.restType === "short" || merged.restType === "long")) ||
           (restKind === "short" && merged.restType === "short");
         if (shouldReset && !merged.linkedItemId) {
           const updated = { ...merged, current: merged.max };
-          item.metadata[`${SHEET_TRACKERS_ID}_${updated.id}`] = updated;
+          writeChunkedSheetValue(item.metadata, flatKey, updated);
         }
       }
       item.metadata[SHEET_TRACKERS_ID] = trackerStubs;
