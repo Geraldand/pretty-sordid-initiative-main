@@ -122,49 +122,47 @@ export function resolveImpactWrapperClass(impact?: SlideImpact, compact?: boolea
   return undefined;
 }
 
-// GPU-friendly color grade overlay for smooth 60fps panning on large battlemaps
+// Ultra-lightweight alpha-composited color grading (NO mix-blend-mode readback stalls on low-end GPUs)
 export function TheaterColorGradeLayer({ filter }: { filter?: SlideFilter }) {
   if (!filter || filter === "none") return null;
 
   const vignette = resolveVignetteOverlay(filter);
-  const washMap: Record<Exclude<SlideFilter, "none">, { bg: string; blend?: string }> = {
-    golden: { bg: "rgba(245,158,11,0.15)", blend: "soft-light" },
-    sepia: { bg: "rgba(120,72,24,0.34)", blend: "color" },
-    emerald: { bg: "rgba(6,95,70,0.24)", blend: "multiply" },
-    midnight: { bg: "rgba(15,23,66,0.38)", blend: "multiply" },
-    crimson: { bg: "rgba(153,27,27,0.26)", blend: "multiply" },
-    noir: { bg: "#000000", blend: "saturation" },
-    arcaneViolet: { bg: "rgba(88,28,135,0.28)", blend: "multiply" },
-    frostPale: { bg: "rgba(186,230,253,0.2)", blend: "soft-light" },
-    sunset: { bg: "linear-gradient(to bottom, rgba(234,88,12,0.24), rgba(127,29,29,0.26))", blend: "multiply" },
-    dreamy: { bg: "rgba(216,180,254,0.18)", blend: "screen" },
-    toxic: { bg: "rgba(101,163,13,0.24)", blend: "multiply" },
-    abyssal: { bg: "rgba(8,12,30,0.48)", blend: "multiply" },
-    parchmentTone: { bg: "rgba(214,185,134,0.25)", blend: "multiply" },
-    bleachBypass: { bg: "rgba(30,41,59,0.38)", blend: "saturation" },
-    moonlitSilver: { bg: "rgba(148,163,184,0.22)", blend: "color" },
+  const washMap: Record<Exclude<SlideFilter, "none">, string> = {
+    golden: "rgba(245, 158, 11, 0.16)",
+    sepia: "rgba(120, 72, 24, 0.28)",
+    emerald: "rgba(6, 95, 70, 0.24)",
+    midnight: "rgba(15, 23, 66, 0.38)",
+    crimson: "rgba(153, 27, 27, 0.24)",
+    noir: "rgba(15, 23, 42, 0.42)",
+    arcaneViolet: "rgba(88, 28, 135, 0.26)",
+    frostPale: "rgba(186, 230, 253, 0.16)",
+    sunset: "linear-gradient(to bottom, rgba(234,88,12,0.22), rgba(127,29,29,0.24))",
+    dreamy: "rgba(216, 180, 254, 0.16)",
+    toxic: "rgba(77, 124, 15, 0.22)",
+    abyssal: "rgba(6, 10, 26, 0.48)",
+    parchmentTone: "rgba(180, 145, 92, 0.22)",
+    bleachBypass: "rgba(30, 41, 59, 0.32)",
+    moonlitSilver: "rgba(148, 163, 184, 0.18)",
   };
 
-  const wash = washMap[filter];
+  const washBg = washMap[filter];
 
   return (
     <>
-      {wash && (
-        <Box
-          sx={{
+      {washBg && (
+        <div
+          style={{
             position: "absolute",
             inset: 0,
-            background: wash.bg,
-            mixBlendMode: (wash.blend as any) || "normal",
+            background: washBg,
             pointerEvents: "none",
             zIndex: 6,
-            transition: "opacity 0.35s ease",
           }}
         />
       )}
       {vignette && (
-        <Box
-          sx={{
+        <div
+          style={{
             position: "absolute",
             inset: 0,
             background: vignette,
@@ -677,9 +675,11 @@ export function TheaterImpactOverlay({
             width: "48%",
             aspectRatio: "1 / 1",
             borderRadius: "50%",
+            borderWidth: "5px",
             borderStyle: "solid",
             borderColor: "rgba(224,242,254,0.92)",
-            boxShadow: "0 0 32px rgba(56,189,248,0.85), inset 0 0 24px rgba(56,189,248,0.65)",
+            boxShadow: "0 0 28px rgba(56,189,248,0.8), inset 0 0 20px rgba(56,189,248,0.6)",
+            willChange: "transform, opacity",
           }}
         />
       </Box>
@@ -694,22 +694,21 @@ export function TheaterImpactOverlay({
             position: "absolute",
             inset: 0,
             background:
-              "radial-gradient(ellipse at 50% 95%, rgba(254,240,138,0.52) 0%, rgba(249,115,22,0.46) 36%, rgba(185,28,28,0.28) 68%, transparent 100%)",
-            mixBlendMode: "screen",
+              "radial-gradient(ellipse at 50% 95%, rgba(254,240,138,0.48) 0%, rgba(249,115,22,0.4) 36%, rgba(185,28,28,0.22) 68%, transparent 100%)",
+            willChange: "opacity",
           }}
         />
         <Box
           className="impact-fire-wave"
           sx={{
             position: "absolute",
-            left: "-10%",
-            right: "-10%",
-            top: "-25%",
-            height: "150%",
+            left: "-6%",
+            right: "-6%",
+            top: "-22%",
+            height: "144%",
             background:
-              "linear-gradient(to top, transparent 0%, rgba(185,28,28,0.34) 24%, rgba(249,115,22,0.52) 48%, rgba(254,240,138,0.42) 64%, transparent 100%)",
-            mixBlendMode: "screen",
-            filter: "blur(18px)",
+              "linear-gradient(to top, transparent 0%, rgba(185,28,28,0.28) 22%, rgba(249,115,22,0.44) 48%, rgba(254,240,138,0.34) 66%, transparent 100%)",
+            willChange: "transform, opacity",
           }}
         />
       </Box>
@@ -744,9 +743,11 @@ export function TheaterImpactOverlay({
             width: "52%",
             aspectRatio: "1 / 1",
             borderRadius: "50%",
+            borderWidth: "5px",
             borderStyle: "dashed",
             borderColor: "rgba(192,132,252,0.95)",
-            boxShadow: "0 0 38px rgba(168,85,247,0.9), inset 0 0 32px rgba(56,189,248,0.7)",
+            boxShadow: "0 0 32px rgba(168,85,247,0.85), inset 0 0 26px rgba(56,189,248,0.65)",
+            willChange: "transform, opacity",
           }}
         />
       </Box>

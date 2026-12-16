@@ -8,6 +8,7 @@ import VideocamOffRoundedIcon from "@mui/icons-material/VideocamOffRounded";
 import VolumeUpRoundedIcon from "@mui/icons-material/VolumeUpRounded";
 import VolumeOffRoundedIcon from "@mui/icons-material/VolumeOffRounded";
 import CasinoRoundedIcon from "@mui/icons-material/CasinoRounded";
+import ShuffleRoundedIcon from "@mui/icons-material/ShuffleRounded";
 import BoltRoundedIcon from "@mui/icons-material/BoltRounded";
 import CloseIcon from "@mui/icons-material/Close";
 import MoreVertRoundedIcon from "@mui/icons-material/MoreVertRounded";
@@ -89,6 +90,7 @@ import {
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
 import { EnvIcon } from "../components/EnvIcon";
 import { BACKUP_MODAL_ID } from "../modals/BackupModal";
+import { RANDOM_PICK_MODAL_ID } from "../helpers/randomPickerStore";
 import {
   getSoundMuted,
   setSoundMuted,
@@ -162,6 +164,7 @@ export function InitiativeTracker({
   const selection = useSelection();
   const prevHashRef = useRef<string>("");
   const tipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const countTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const itemsDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const initializedViewRef = useRef<boolean>(false);
@@ -169,8 +172,16 @@ export function InitiativeTracker({
   const prevHasActiveTurnRef = useRef<boolean>(false);
 
   useEffect(() => {
+    return () => {
+      if (tipTimeoutRef.current) clearTimeout(tipTimeoutRef.current);
+      Object.values(countTimersRef.current).forEach((t) => clearTimeout(t));
+      countTimersRef.current = {};
+    };
+  }, []);
+
+  useEffect(() => {
     const handleSceneMetadataChange = (sceneMetadata: Metadata) => {
-      setRoundCount(readNumberFromMetadata(sceneMetadata, ROUND_COUNT_METADATA_ID, roundCount));
+      setRoundCount((prev) => readNumberFromMetadata(sceneMetadata, ROUND_COUNT_METADATA_ID, prev));
       const evts = sceneMetadata[COMBAT_EVENTS_META_KEY] as CombatEventEntry[] | undefined;
       setCombatEvents(Array.isArray(evts) ? evts : []);
     };
@@ -180,11 +191,11 @@ export function InitiativeTracker({
 
   useEffect(() => {
     const handleRoomMetadataChange = (roomMetadata: Metadata) => {
-      setSortAscending(readBooleanFromMetadata(roomMetadata, SORT_ASCENDING_METADATA_ID, sortAscending));
-      setAdvancedControls(readBooleanFromMetadata(roomMetadata, ADVANCED_CONTROLS_METADATA_ID, advancedControls));
-      setDisplayRound(readBooleanFromMetadata(roomMetadata, DISPLAY_ROUND_METADATA_ID, displayRound));
-      setDisableNotifications(readBooleanFromMetadata(roomMetadata, DISABLE_NOTIFICATION_METADATA_ID, disableNotifications));
-      setSelectActiveItem(readNumberFromMetadata(roomMetadata, SELECT_ACTIVE_ITEM_METADATA_ID, selectActiveItem));
+      setSortAscending((prev) => readBooleanFromMetadata(roomMetadata, SORT_ASCENDING_METADATA_ID, prev));
+      setAdvancedControls((prev) => readBooleanFromMetadata(roomMetadata, ADVANCED_CONTROLS_METADATA_ID, prev));
+      setDisplayRound((prev) => readBooleanFromMetadata(roomMetadata, DISPLAY_ROUND_METADATA_ID, prev));
+      setDisableNotifications((prev) => readBooleanFromMetadata(roomMetadata, DISABLE_NOTIFICATION_METADATA_ID, prev));
+      setSelectActiveItem((prev) => readNumberFromMetadata(roomMetadata, SELECT_ACTIVE_ITEM_METADATA_ID, prev));
       setCollabState(parseCollabState(roomMetadata));
       const custom = roomMetadata[CUSTOM_STATUSES_KEY] as CustomStatusDef[] | undefined;
       if (Array.isArray(custom)) setCustomStatuses(custom);
@@ -611,15 +622,29 @@ export function InitiativeTracker({
     setInitiativeItems((prev) =>
       prev.map((item) => (item.id === id ? { ...item, count: newCount } : item))
     );
-    OBR.scene.items.updateItems([id], (items) => {
-      for (const item of items) {
-        const metadata = item.metadata[getPluginId("metadata")];
-        if (isMetadata(metadata)) metadata.count = newCount;
-      }
-    });
+    if (countTimersRef.current[id]) clearTimeout(countTimersRef.current[id]);
+    countTimersRef.current[id] = setTimeout(() => {
+      delete countTimersRef.current[id];
+      OBR.scene.items.updateItems([id], (items) => {
+        for (const item of items) {
+          const metadata = item.metadata[getPluginId("metadata")];
+          if (isMetadata(metadata)) metadata.count = newCount;
+        }
+      });
+    }, 240);
   }
   async function handleInitiativeCountCommit(id: string, finalCount: string) {
     if (role === "PLAYER") return;
+    if (countTimersRef.current[id]) {
+      clearTimeout(countTimersRef.current[id]);
+      delete countTimersRef.current[id];
+    }
+    await OBR.scene.items.updateItems([id], (items) => {
+      for (const item of items) {
+        const metadata = item.metadata[getPluginId("metadata")];
+        if (isMetadata(metadata)) metadata.count = finalCount;
+      }
+    });
     const newVal = parseFloat(finalCount) || 0;
     const others = sortedTokens.filter((t) => t.id !== id);
     const insertIdx = others.findIndex((t) => {
@@ -729,6 +754,19 @@ export function InitiativeTracker({
                   sx={{ color: "#bb99ff", "&:hover": { bgcolor: "rgba(187,153,255,0.16)" } }}
                 >
                   <CasinoRoundedIcon fontSize="small" />
+                </IconButton>
+              </FloatingHoverCard>
+
+              <FloatingHoverCard cardWidth={145} content="從玩家小隊隨機抽取成員">
+                <IconButton
+                  size="small"
+                  onClick={() => {
+                    playClickSound();
+                    openCenteredSubModal(RANDOM_PICK_MODAL_ID, "randompicker=true", 420, 460);
+                  }}
+                  sx={{ color: "#38bdf8", "&:hover": { bgcolor: "rgba(56,189,248,0.16)" } }}
+                >
+                  <ShuffleRoundedIcon fontSize="small" />
                 </IconButton>
               </FloatingHoverCard>
 

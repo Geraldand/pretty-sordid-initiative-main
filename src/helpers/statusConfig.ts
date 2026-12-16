@@ -1,4 +1,4 @@
-import { StatusTone } from "../components/InitiativeItem";
+import { StatusTone, StatusMechanicalEffects } from "../components/InitiativeItem";
 
 export interface StatusDef {
   name: string;
@@ -8,15 +8,95 @@ export interface StatusDef {
   category: string;
   description: string;
   iconUrl?: string;
+  effects?: StatusMechanicalEffects;
 }
 
 export interface CustomStatusDef {
+  id?: string;
   name: string;
   iconUrl?: string;
   iconKey?: string;
   tone?: StatusTone;
   description?: string;
   category?: string;
+  effects?: StatusMechanicalEffects;
+}
+
+export const STATUS_ROLL_TARGET_OPTIONS: Array<{ id: string; label: string; group: string }> = [
+  { id: "all_d20", label: "全部檢定 (d20)", group: "通用與戰鬥" },
+  { id: "all_attacks", label: "全部攻擊", group: "通用與戰鬥" },
+  { id: "melee_attack", label: "近戰攻擊", group: "通用與戰鬥" },
+  { id: "ranged_attack", label: "遠程攻擊", group: "通用與戰鬥" },
+  { id: "spell_attack", label: "法術攻擊", group: "通用與戰鬥" },
+  { id: "damage", label: "全部傷害", group: "通用與戰鬥" },
+  { id: "melee_damage", label: "近戰傷害", group: "通用與戰鬥" },
+  { id: "ranged_damage", label: "遠程傷害", group: "通用與戰鬥" },
+  { id: "initiative", label: "先攻", group: "通用與戰鬥" },
+  { id: "all_saves", label: "全部豁免", group: "豁免檢定" },
+  { id: "save_str", label: "力量豁免", group: "豁免檢定" },
+  { id: "save_dex", label: "敏捷豁免", group: "豁免檢定" },
+  { id: "save_con", label: "體質豁免", group: "豁免檢定" },
+  { id: "save_int", label: "智力豁免", group: "豁免檢定" },
+  { id: "save_wis", label: "感知豁免", group: "豁免檢定" },
+  { id: "save_cha", label: "魅力豁免", group: "豁免檢定" },
+  { id: "check_str", label: "力量屬性檢定", group: "屬性檢定" },
+  { id: "check_dex", label: "敏捷屬性檢定", group: "屬性檢定" },
+  { id: "check_con", label: "體質屬性檢定", group: "屬性檢定" },
+  { id: "check_int", label: "智力屬性檢定", group: "屬性檢定" },
+  { id: "check_wis", label: "感知屬性檢定", group: "屬性檢定" },
+  { id: "check_cha", label: "魅力屬性檢定", group: "屬性檢定" },
+  { id: "all_skills", label: "全部技能", group: "指定技能" },
+  { id: "skill_athletics", label: "運動（力量）", group: "指定技能" },
+  { id: "skill_acrobatics", label: "特技（敏捷）", group: "指定技能" },
+  { id: "skill_sleightOfHand", label: "巧手（敏捷）", group: "指定技能" },
+  { id: "skill_stealth", label: "隱匿（敏捷）", group: "指定技能" },
+  { id: "skill_arcana", label: "奧秘（智力）", group: "指定技能" },
+  { id: "skill_history", label: "歷史（智力）", group: "指定技能" },
+  { id: "skill_investigation", label: "調查（智力）", group: "指定技能" },
+  { id: "skill_nature", label: "自然（智力）", group: "指定技能" },
+  { id: "skill_religion", label: "宗教（智力）", group: "指定技能" },
+  { id: "skill_animalHandling", label: "馴獸（感知）", group: "指定技能" },
+  { id: "skill_insight", label: "洞悉（感知）", group: "指定技能" },
+  { id: "skill_medicine", label: "醫療（感知）", group: "指定技能" },
+  { id: "skill_perception", label: "察覺（感知）", group: "指定技能" },
+  { id: "skill_survival", label: "生存（感知）", group: "指定技能" },
+  { id: "skill_deception", label: "欺瞞（魅力）", group: "指定技能" },
+  { id: "skill_intimidation", label: "威嚇（魅力）", group: "指定技能" },
+  { id: "skill_performance", label: "表演（魅力）", group: "指定技能" },
+  { id: "skill_persuasion", label: "說服（魅力）", group: "指定技能" },
+];
+
+export function formatStatusEffectsTags(
+  effects?: StatusMechanicalEffects,
+  statusName?: string
+): string[] {
+  const tags: string[] = [];
+  if (effects?.acMod) tags.push(`AC ${effects.acMod > 0 ? `+${effects.acMod}` : effects.acMod}`);
+  if (effects?.speedMod) tags.push(`速度 ${effects.speedMod > 0 ? `+${effects.speedMod}` : effects.speedMod}呎`);
+  if (effects?.tempHp && effects.tempHp > 0) tags.push(`臨時HP +${effects.tempHp}`);
+
+  if (Array.isArray(effects?.rollEffects) && effects!.rollEffects.length > 0) {
+    for (const ef of effects!.rollEffects) {
+      if (!ef?.target) continue;
+      const tLabel =
+        STATUS_ROLL_TARGET_OPTIONS.find((o) => o.id === ef.target)?.label || ef.target;
+      const parts: string[] = [];
+      if (ef.flatBonus) parts.push(ef.flatBonus > 0 ? `+${ef.flatBonus}` : `${ef.flatBonus}`);
+      if (ef.bonusDice?.trim()) {
+        const d = ef.bonusDice.trim();
+        parts.push(d.startsWith("+") || d.startsWith("-") ? d : `+${d}`);
+      }
+      if (ef.rollMode === "advantage") parts.push("優勢");
+      if (ef.rollMode === "disadvantage") parts.push("劣勢");
+      if (parts.length > 0) tags.push(`${tLabel} ${parts.join(" ")}`);
+    }
+  } else if (statusName === "祝福") {
+    tags.push("攻擊/豁免 +1d4");
+  } else if (statusName === "詛咒") {
+    tags.push("攻擊/豁免 -1d4");
+  }
+
+  return tags;
 }
 
 export const STATUS_TONE_STYLES: Record<
@@ -239,8 +319,13 @@ export const DEFAULT_STATUSES: StatusDef[] = [
 
 export function findStatusDef(
   name: string,
-  customStatuses: CustomStatusDef[] = []
+  customStatuses: CustomStatusDef[] = [],
+  customStatusId?: string
 ): StatusDef | CustomStatusDef | undefined {
+  if (customStatusId) {
+    const byId = customStatuses.find((c) => c.id === customStatusId || c.name === customStatusId);
+    if (byId) return byId;
+  }
   return (
     DEFAULT_STATUSES.find((s) => s.name === name) ||
     customStatuses.find((c) => c.name === name)

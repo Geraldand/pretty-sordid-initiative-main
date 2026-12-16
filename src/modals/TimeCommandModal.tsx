@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
-import OBR, { Metadata } from "@owlbear-rodeo/sdk";
-import { Box, Stack, Typography, Button, IconButton, Chip } from "@mui/material";
+import OBR, { isImage, Item, Metadata } from "@owlbear-rodeo/sdk";
+import { Avatar, Box, Stack, Typography, Button, IconButton, Chip } from "@mui/material";
 import CloseIcon from "@mui/icons-material/Close";
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import AccessTimeRoundedIcon from "@mui/icons-material/AccessTimeRounded";
 import EventNoteRoundedIcon from "@mui/icons-material/EventNoteRounded";
 import RestartAltRoundedIcon from "@mui/icons-material/RestartAltRounded";
+import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import { getPluginId } from "../helpers/getPluginId";
 import {
   DEFAULT_COLLAB_STATE,
@@ -22,12 +23,45 @@ import {
   setCollabPeriod,
 } from "../helpers/roomCollabStore";
 import { advanceTimeOnAllTokenStatuses } from "../helpers/characterSheetBridge";
+import { TokenStatus, formatStatusDuration } from "../components/InitiativeItem";
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
 import { playClickSound } from "../helpers/sound";
 
 export const TIME_MODAL_ID = getPluginId("time-command-modal");
 
 const DEADLINE_COLORS = ["#fb7185", "#fbbf24", "#bb99ff", "#38bdf8", "#34d399"];
+
+const DARK_INPUT_STYLE: React.CSSProperties = {
+  flex: 1,
+  minWidth: 0,
+  borderRadius: 999,
+  background: "rgba(0, 0, 0, 0.42)",
+  border: "1px solid rgba(255, 255, 255, 0.16)",
+  padding: "6px 12px",
+  fontSize: 12,
+  fontWeight: 700,
+  color: "#f8fafc",
+  outline: "none",
+};
+
+const DAY_INPUT_STYLE: React.CSSProperties = {
+  width: 40,
+  background: "transparent",
+  border: "none",
+  textAlign: "center",
+  fontSize: 12,
+  fontWeight: 900,
+  color: "#e9d5ff",
+  outline: "none",
+  fontFamily: "monospace",
+};
+
+interface ActiveTokenTimedStatus {
+  tokenId: string;
+  tokenName: string;
+  avatarUrl: string;
+  status: TokenStatus;
+}
 
 export function TimeCommandModal() {
   const [role, setRole] = useState<"GM" | "PLAYER">("PLAYER");
@@ -36,6 +70,7 @@ export function TimeCommandModal() {
   const [timerMin, setTimerMin] = useState(60);
   const [deadlineTitle, setDeadlineTitle] = useState("");
   const [deadlineDays, setDeadlineDays] = useState(3);
+  const [timedStatuses, setTimedStatuses] = useState<ActiveTokenTimedStatus[]>([]);
 
   useEffect(() => {
     OBR.player.getRole().then(setRole);
@@ -45,9 +80,35 @@ export function TimeCommandModal() {
     OBR.room.getMetadata().then(apply);
     const unsubRoom = OBR.room.onMetadataChange(apply);
 
+    const initKey = getPluginId("metadata");
+    const syncStatuses = (items: Item[]) => {
+      const list: ActiveTokenTimedStatus[] = [];
+      for (const item of items) {
+        if (!isImage(item) || (item.layer !== "CHARACTER" && item.layer !== "MOUNT")) continue;
+        const meta = item.metadata[initKey] as { statuses?: TokenStatus[] } | undefined;
+        if (!meta || !Array.isArray(meta.statuses)) continue;
+        const tokenName = (item as any).text?.plainText || item.name || "單位";
+        for (const st of meta.statuses) {
+          if (st.duration > 0) {
+            list.push({
+              tokenId: item.id,
+              tokenName,
+              avatarUrl: item.image.url,
+              status: st,
+            });
+          }
+        }
+      }
+      setTimedStatuses(list);
+    };
+
+    OBR.scene.items.getItems().then(syncStatuses).catch(() => {});
+    const unsubItems = OBR.scene.items.onChange(syncStatuses);
+
     return () => {
       unsubRole();
       unsubRoom();
+      unsubItems();
     };
   }, []);
 
@@ -56,7 +117,7 @@ export function TimeCommandModal() {
     await saveCollabState(next);
   };
 
-  const handleSetDayDirect = (nextDayValue: number) => {
+  const handleSetDayDirect = async (nextDayValue: number) => {
     if (role !== "GM") return;
     playClickSound();
     const safeDay = Math.max(1, Math.round(nextDayValue));
@@ -65,13 +126,45 @@ export function TimeCommandModal() {
       ...d,
       remainingDays: Math.max(0, d.remainingDays - deltaDays),
     }));
-    commit({ ...state, day: safeDay, deadlines: nextDeadlines });
+    const deltaMin = deltaDays > 0 ? deltaDays * 1440 : 0;
+    const nextTimers =
+      deltaMin > 0
+        ? state.timers.map((t) => ({ ...t, remainingMin: Math.max(0, t.remainingMin - deltaMin) }))
+        : state.timers;
+    await commit({ ...state, day: safeDay, deadlines: nextDeadlines, timers: nextTimers });
+    if (deltaMin > 0) {
+      const expiredStatuses = await advanceTimeOnAllTokenStatuses(deltaMin);
+      if (expiredStatuses.length > 0) {
+        OBR.notification.show(`時效結束：${expiredStatuses.join("、")}`, "INFO").catch(() => {});
+      }
+    }
   };
 
-  const handleSelectPeriodDirect = (idx: number) => {
+  const handleSelectPeriodDirect = async (idx: number) => {
     if (role !== "GM") return;
     playClickSound();
-    commit(setCollabPeriod(state, idx));
+    const target = TIME_PERIODS[idx] || TIME_PERIODS[0];
+    let forwardMin = 0;
+    if (idx > state.timeIndex) {
+      if (target.startMinute > state.minuteOfDay) {
+        forwardMin = target.startMinute - state.minuteOfDay;
+      } else if (target.startMinute === 0 && state.minuteOfDay > 0) {
+        forwardMin = 1440 - state.minuteOfDay;
+      }
+    }
+    if (forwardMin > 0) {
+      const { nextState, expiredTimers, reachedDeadlines } = advanceCollabClock(state, forwardMin);
+      await commit({ ...nextState, minuteOfDay: target.startMinute, timeIndex: idx });
+      const expiredStatuses = await advanceTimeOnAllTokenStatuses(forwardMin);
+      const allNotices = [...expiredTimers, ...expiredStatuses];
+      if (reachedDeadlines.length > 0) {
+        OBR.notification.show(`倒數期限已抵達：${reachedDeadlines.join("、")}`, "WARNING").catch(() => {});
+      } else if (allNotices.length > 0) {
+        OBR.notification.show(`時效結束：${allNotices.join("、")}`, "INFO").catch(() => {});
+      }
+    } else {
+      await commit(setCollabPeriod(state, idx));
+    }
   };
 
   const handleAdvanceMinutes = async (minutes: number) => {
@@ -263,7 +356,7 @@ export function TimeCommandModal() {
                   const val = parseInt(e.target.value, 10);
                   if (!isNaN(val) && val >= 1) handleSetDayDirect(val);
                 }}
-                className="w-10 bg-transparent text-center text-xs font-black text-[#e9d5ff] outline-none"
+                style={DAY_INPUT_STYLE}
               />
               <Typography sx={{ fontSize: 11, color: "rgba(255,255,255,0.65)", pr: 0.4 }}>天</Typography>
               {role === "GM" && (
@@ -344,8 +437,11 @@ export function TimeCommandModal() {
                 type="text"
                 value={deadlineTitle}
                 onChange={(e) => setDeadlineTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleAddDeadline();
+                }}
                 placeholder="例如：儀式倒數、聚會倒數"
-                className="flex-1 min-w-0 rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs font-bold text-white outline-none focus:border-[#bb99ff]"
+                style={DARK_INPUT_STYLE}
               />
               <Stack direction="row" alignItems="center" sx={{ bgcolor: "rgba(0,0,0,0.35)", borderRadius: 99, px: 0.5, border: "1px solid rgba(255,255,255,0.12)" }}>
                 <Button size="small" onClick={() => setDeadlineDays((v) => Math.max(1, v - 1))} sx={{ minWidth: 22, p: 0, color: "white" }}>-</Button>
@@ -490,8 +586,14 @@ export function TimeCommandModal() {
                   type="text"
                   value={timerName}
                   onChange={(e) => setTimerName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      handleAddTimer(timerName, timerMin);
+                      setTimerName("");
+                    }
+                  }}
                   placeholder="自訂計時名稱"
-                  className="flex-1 min-w-0 rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs font-bold text-white outline-none focus:border-[#bb99ff]"
+                  style={DARK_INPUT_STYLE}
                 />
                 <Stack direction="row" alignItems="center" sx={{ bgcolor: "rgba(0,0,0,0.35)", borderRadius: 99, px: 0.5, border: "1px solid rgba(255,255,255,0.12)" }}>
                   <Button size="small" onClick={() => setTimerMin((v) => Math.max(10, v - 10))} sx={{ minWidth: 22, p: 0, color: "white" }}>-</Button>
@@ -513,72 +615,130 @@ export function TimeCommandModal() {
           )}
 
           <Box sx={{ flex: 1, overflowY: "auto", pr: 0.5 }}>
-            {state.timers.length === 0 ? (
+            {state.timers.length === 0 && timedStatuses.length === 0 ? (
               <Typography sx={{ textAlign: "center", fontSize: 12, color: "rgba(255,255,255,0.35)", py: 6 }}>
-                無分鐘計時項目
+                無計時或限時狀態
               </Typography>
             ) : (
-              <Stack spacing={1}>
-                {state.timers.map((t) => {
-                  const expired = t.remainingMin <= 0;
-                  const pct = t.maxMin > 0 ? Math.min(100, (t.remainingMin / t.maxMin) * 100) : 0;
-                  return (
-                    <Box
-                      key={t.id}
-                      sx={{
-                        p: 1.25,
-                        borderRadius: 2.5,
-                        bgcolor: expired ? "rgba(244,63,94,0.16)" : "rgba(0,0,0,0.22)",
-                        border: `1px solid ${expired ? "#f43f5e" : "rgba(255,255,255,0.08)"}`,
-                      }}
-                    >
-                      <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.6}>
-                        <Typography sx={{ fontSize: 13, fontWeight: "bold", color: expired ? "#fda4af" : "white" }}>
-                          {t.name}
-                        </Typography>
-                        <Stack direction="row" alignItems="center" spacing={0.4}>
-                          <Typography sx={{ fontSize: 11, fontFamily: "monospace", fontWeight: "bold", color: expired ? "#fb7185" : "#bb99ff" }}>
-                            {expired ? "已結束" : `剩 ${t.remainingMin} 分`}
-                          </Typography>
-                          {role === "GM" && (
-                            <FloatingHoverCard content="重置補滿計時" cardWidth={100}>
-                              <IconButton
-                                size="small"
-                                onClick={() => {
-                                  playClickSound();
-                                  commit({
-                                    ...state,
-                                    timers: state.timers.map((x) =>
-                                      x.id === t.id ? { ...x, remainingMin: x.maxMin } : x
-                                    ),
-                                  });
-                                }}
-                                sx={{ p: 0.2, color: "rgba(255,255,255,0.5)", "&:hover": { color: "#34d399" } }}
-                              >
-                                <RestartAltRoundedIcon sx={{ fontSize: 14 }} />
-                              </IconButton>
-                            </FloatingHoverCard>
-                          )}
-                          {role === "GM" && (
-                            <IconButton
-                              size="small"
-                              onClick={() => {
-                                playClickSound();
-                                commit({ ...state, timers: state.timers.filter((x) => x.id !== t.id) });
-                              }}
-                              sx={{ p: 0.2, color: "rgba(255,255,255,0.45)", "&:hover": { color: "#f87171" } }}
-                            >
-                              <DeleteOutlineRoundedIcon sx={{ fontSize: 15 }} />
-                            </IconButton>
-                          )}
+              <Stack spacing={1.2}>
+                {state.timers.length > 0 && (
+                  <Stack spacing={1}>
+                    {state.timers.map((t) => {
+                      const expired = t.remainingMin <= 0;
+                      const pct = t.maxMin > 0 ? Math.min(100, (t.remainingMin / t.maxMin) * 100) : 0;
+                      return (
+                        <Box
+                          key={t.id}
+                          sx={{
+                            p: 1.25,
+                            borderRadius: 2.5,
+                            bgcolor: expired ? "rgba(244,63,94,0.16)" : "rgba(0,0,0,0.22)",
+                            border: `1px solid ${expired ? "#f43f5e" : "rgba(255,255,255,0.08)"}`,
+                          }}
+                        >
+                          <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.6}>
+                            <Typography sx={{ fontSize: 13, fontWeight: "bold", color: expired ? "#fda4af" : "white" }}>
+                              {t.name}
+                            </Typography>
+                            <Stack direction="row" alignItems="center" spacing={0.4}>
+                              <Typography sx={{ fontSize: 11, fontFamily: "monospace", fontWeight: "bold", color: expired ? "#fb7185" : "#bb99ff" }}>
+                                {expired ? "已結束" : `剩 ${t.remainingMin} 分`}
+                              </Typography>
+                              {role === "GM" && (
+                                <FloatingHoverCard content="重置補滿計時" cardWidth={100}>
+                                  <IconButton
+                                    size="small"
+                                    onClick={() => {
+                                      playClickSound();
+                                      commit({
+                                        ...state,
+                                        timers: state.timers.map((x) =>
+                                          x.id === t.id ? { ...x, remainingMin: x.maxMin } : x
+                                        ),
+                                      });
+                                    }}
+                                    sx={{ p: 0.2, color: "rgba(255,255,255,0.5)", "&:hover": { color: "#34d399" } }}
+                                  >
+                                    <RestartAltRoundedIcon sx={{ fontSize: 14 }} />
+                                  </IconButton>
+                                </FloatingHoverCard>
+                              )}
+                              {role === "GM" && (
+                                <IconButton
+                                  size="small"
+                                  onClick={() => {
+                                    playClickSound();
+                                    commit({ ...state, timers: state.timers.filter((x) => x.id !== t.id) });
+                                  }}
+                                  sx={{ p: 0.2, color: "rgba(255,255,255,0.45)", "&:hover": { color: "#f87171" } }}
+                                >
+                                  <DeleteOutlineRoundedIcon sx={{ fontSize: 15 }} />
+                                </IconButton>
+                              )}
+                            </Stack>
+                          </Stack>
+                          <Box sx={{ width: "100%", height: 5, borderRadius: 99, bgcolor: "rgba(0,0,0,0.35)", overflow: "hidden" }}>
+                            <Box sx={{ width: `${pct}%`, height: "100%", bgcolor: expired ? "#f43f5e" : "#bb99ff", transition: "width 0.3s" }} />
+                          </Box>
+                        </Box>
+                      );
+                    })}
+                  </Stack>
+                )}
+
+                {timedStatuses.length > 0 && (
+                  <Box>
+                    <Stack direction="row" alignItems="center" spacing={0.6} mb={0.75}>
+                      <AutoAwesomeRoundedIcon sx={{ fontSize: 14, color: "#c084fc" }} />
+                      <Typography sx={{ fontSize: 11.5, fontWeight: 900, color: "#d8b4fe" }}>
+                        角色限時狀態（隨時間同步倒數）
+                      </Typography>
+                    </Stack>
+                    <Stack spacing={0.65}>
+                      {timedStatuses.map((entry, idx) => (
+                        <Stack
+                          key={`${entry.tokenId}-${entry.status.name}-${idx}`}
+                          direction="row"
+                          alignItems="center"
+                          justifyContent="space-between"
+                          spacing={1}
+                          sx={{
+                            px: 1.15,
+                            py: 0.75,
+                            borderRadius: 2,
+                            bgcolor: "rgba(187,153,255,0.08)",
+                            border: "1px solid rgba(187,153,255,0.22)",
+                          }}
+                        >
+                          <Stack direction="row" alignItems="center" spacing={0.85} sx={{ minWidth: 0 }}>
+                            <Avatar src={entry.avatarUrl} sx={{ width: 22, height: 22, flexShrink: 0 }} />
+                            <Box sx={{ minWidth: 0 }}>
+                              <Typography sx={{ fontSize: 12, fontWeight: 800, color: "white", lineHeight: 1.2 }} noWrap>
+                                {entry.status.name}
+                              </Typography>
+                              <Typography sx={{ fontSize: 10.5, color: "rgba(255,255,255,0.55)" }} noWrap>
+                                {entry.tokenName}
+                              </Typography>
+                            </Box>
+                          </Stack>
+                          <Chip
+                            size="small"
+                            label={formatStatusDuration(entry.status.duration, entry.status.unit)}
+                            sx={{
+                              height: 20,
+                              fontSize: 10.5,
+                              fontWeight: 900,
+                              fontFamily: "monospace",
+                              bgcolor: "rgba(0,0,0,0.35)",
+                              color: "#e9d5ff",
+                              flexShrink: 0,
+                            }}
+                          />
                         </Stack>
-                      </Stack>
-                      <Box sx={{ width: "100%", height: 5, borderRadius: 99, bgcolor: "rgba(0,0,0,0.35)", overflow: "hidden" }}>
-                        <Box sx={{ width: `${pct}%`, height: "100%", bgcolor: expired ? "#f43f5e" : "#bb99ff", transition: "width 0.3s" }} />
-                      </Box>
-                    </Box>
-                  );
-                })}
+                      ))}
+                    </Stack>
+                  </Box>
+                )}
               </Stack>
             )}
           </Box>

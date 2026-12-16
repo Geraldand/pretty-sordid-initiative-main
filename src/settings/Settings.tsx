@@ -23,13 +23,16 @@ import {
   DEFAULT_STATUSES,
   STATUS_TONE_STYLES,
   VECTOR_ICON_KEYS,
+  STATUS_ROLL_TARGET_OPTIONS,
   CustomStatusDef,
   findStatusDef,
+  formatStatusEffectsTags,
 } from "../helpers/statusConfig";
 import {
   StatusDurationUnit,
   StatusTone,
   TokenStatus,
+  StatusMechanicalEffects,
   formatStatusDuration,
   cleanTokenStatus,
 } from "../components/InitiativeItem";
@@ -39,7 +42,9 @@ import {
   extractCharacterSnapshot,
   CharacterSheetSnapshot,
   updateCharacterExhaustion,
+  applyStatusTempHpIfNeeded,
 } from "../helpers/characterSheetBridge";
+import { getUtf8ByteLength } from "../helpers/roomCollabStore";
 import { panToItem } from "../helpers/findItem";
 import { playClickSound } from "../helpers/sound";
 import { STATUS_WORKSHOP_MODAL_ID } from "./SettingsButton";
@@ -371,6 +376,160 @@ function FrostedCasterMenu({
     </Box>
   );
 }
+interface DraftRollEffectRow {
+  id: string;
+  target: string;
+  flatBonus: number;
+  bonusDice: string;
+  rollMode: "none" | "advantage" | "disadvantage";
+}
+
+const ROLL_TARGET_GROUPS = ["通用與戰鬥", "豁免檢定", "屬性檢定", "指定技能"] as const;
+
+function FrostedRollTargetSelect({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (nextTarget: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (ev: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    return () => window.removeEventListener("mousedown", handlePointerDown);
+  }, [open]);
+
+  const currentLabel =
+    STATUS_ROLL_TARGET_OPTIONS.find((o) => o.id === value)?.label || value || "選擇目標";
+
+  return (
+    <Box ref={rootRef} sx={{ position: "relative", flex: 1, minWidth: 132 }}>
+      <Button
+        fullWidth
+        size="small"
+        onClick={() => {
+          playClickSound();
+          setOpen((v) => !v);
+        }}
+        endIcon={
+          <KeyboardArrowDownRoundedIcon
+            sx={{
+              fontSize: 16,
+              color: "#bb99ff",
+              transform: open ? "rotate(180deg)" : "none",
+              transition: "transform 0.16s ease",
+            }}
+          />
+        }
+        sx={{
+          justifyContent: "space-between",
+          textTransform: "none",
+          borderRadius: 99,
+          px: 1.4,
+          py: 0.45,
+          minHeight: 30,
+          bgcolor: "rgba(15,18,30,0.72)",
+          color: "#f8fafc",
+          border: open ? "1px solid #bb99ff" : "1px solid rgba(255,255,255,0.14)",
+          "&:hover": { bgcolor: "rgba(255,255,255,0.08)" },
+        }}
+      >
+        <Typography sx={{ fontSize: 11.5, fontWeight: 800, color: "#f8fafc" }} noWrap>
+          {currentLabel}
+        </Typography>
+      </Button>
+
+      {open && (
+        <Box
+          sx={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            minWidth: 210,
+            top: "calc(100% + 5px)",
+            zIndex: 180,
+            p: 0.65,
+            borderRadius: 2.5,
+            bgcolor: "rgba(22,26,42,0.98)",
+            backdropFilter: "blur(14px)",
+            border: "1px solid rgba(255,255,255,0.15)",
+            boxShadow: "0 16px 38px rgba(0,0,0,0.75)",
+            maxHeight: 240,
+            overflowY: "auto",
+          }}
+        >
+          <Stack spacing={0.5}>
+            {ROLL_TARGET_GROUPS.map((grp) => {
+              const opts = STATUS_ROLL_TARGET_OPTIONS.filter((o) => o.group === grp);
+              return (
+                <Box key={grp}>
+                  <Typography
+                    sx={{
+                      px: 0.9,
+                      pt: 0.4,
+                      pb: 0.25,
+                      fontSize: 9.5,
+                      fontWeight: 900,
+                      color: "#bb99ff",
+                      letterSpacing: 0.4,
+                    }}
+                  >
+                    {grp}
+                  </Typography>
+                  <Stack spacing={0.2}>
+                    {opts.map((opt) => {
+                      const active = opt.id === value;
+                      return (
+                        <Box
+                          key={opt.id}
+                          onClick={() => {
+                            playClickSound();
+                            onChange(opt.id);
+                            setOpen(false);
+                          }}
+                          sx={{
+                            px: 1.05,
+                            py: 0.5,
+                            borderRadius: 1.5,
+                            cursor: "pointer",
+                            bgcolor: active ? "rgba(187,153,255,0.22)" : "transparent",
+                            border: active ? "1px solid rgba(187,153,255,0.55)" : "1px solid transparent",
+                            "&:hover": {
+                              bgcolor: active ? "rgba(187,153,255,0.28)" : "rgba(255,255,255,0.08)",
+                            },
+                          }}
+                        >
+                          <Typography
+                            sx={{
+                              fontSize: 11.5,
+                              fontWeight: active ? 900 : 600,
+                              color: active ? "#e9d5ff" : "#f1f5f9",
+                            }}
+                          >
+                            {opt.label}
+                          </Typography>
+                        </Box>
+                      );
+                    })}
+                  </Stack>
+                </Box>
+              );
+            })}
+          </Stack>
+        </Box>
+      )}
+    </Box>
+  );
+}
+
 export default function Settings(): JSX.Element {
   const [sceneTokens, setSceneTokens] = useState<Item[]>([]);
   const [initiativeOrder, setInitiativeOrder] = useState<Record<string, string>>({});
@@ -393,6 +552,10 @@ export default function Settings(): JSX.Element {
   const [draftIconKey, setDraftIconKey] = useState<string>("sparkle");
   const [draftIconUrl, setDraftIconUrl] = useState<string>("");
   const [draftDesc, setDraftDesc] = useState("");
+  const [draftRollEffects, setDraftRollEffects] = useState<DraftRollEffectRow[]>([]);
+  const [draftAcMod, setDraftAcMod] = useState<number>(0);
+  const [draftSpeedMod, setDraftSpeedMod] = useState<number>(0);
+  const [draftTempHp, setDraftTempHp] = useState<number>(0);
   const [initialApplied, setInitialApplied] = useState(false);
 
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -631,14 +794,17 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
   };
 
   const handleInstantToggleStatus = async (def: {
+    id?: string;
     name: string;
     iconKey?: string;
     iconUrl?: string;
     tone?: StatusTone;
     description?: string;
+    effects?: StatusMechanicalEffects;
+    isCustom?: boolean;
   }) => {
     if (selectedTokenIds.length === 0) {
-      showToast("請先由左側選取目標單位");
+      showToast("請先選取目標單位");
       return;
     }
     playClickSound();
@@ -669,9 +835,12 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
             duration: preset.duration,
             unit: preset.unit,
             iconKey: def.iconKey,
-            iconUrl: def.iconUrl,
+            customStatusId: def.isCustom ? def.id || def.name : undefined,
+            iconUrl: def.isCustom ? undefined : def.iconUrl,
             tone: def.tone || "control",
             description: def.description,
+            effects: def.effects,
+            source: "DM 設定",
             isConcentration: def.name === "專注",
             linkedCasterId: linkedCasterId || undefined,
             linkedCasterName: casterName,
@@ -684,6 +853,10 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
         }
       }
     });
+
+    if (!allHaveIt && def.effects?.tempHp && def.effects.tempHp > 0) {
+      await applyStatusTempHpIfNeeded(selectedTokenIds, def.effects.tempHp, def.name);
+    }
   };
 
   const mutateActiveStatus = async (
@@ -757,11 +930,32 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
       return;
     }
 
+    const validRollEffects = draftRollEffects
+      .filter((r) => r.flatBonus !== 0 || r.bonusDice.trim() !== "" || r.rollMode !== "none")
+      .map((r) => ({
+        target: r.target,
+        ...(r.flatBonus !== 0 ? { flatBonus: r.flatBonus } : {}),
+        ...(r.bonusDice.trim() ? { bonusDice: r.bonusDice.trim() } : {}),
+        ...(r.rollMode !== "none" ? { rollMode: r.rollMode } : {}),
+      }));
+    const effects: StatusMechanicalEffects = {};
+    if (validRollEffects.length > 0) {
+      effects.rollEffects = validRollEffects;
+    }
+    if (draftAcMod !== 0) effects.acMod = draftAcMod;
+    if (draftSpeedMod !== 0) effects.speedMod = draftSpeedMod;
+    if (draftTempHp > 0) effects.tempHp = draftTempHp;
+
+    const existingId = editingCustomName
+      ? customStatuses.find((c) => c.name === editingCustomName)?.id
+      : undefined;
     const entry: CustomStatusDef = {
+      id: existingId || `cst_${Date.now().toString(36)}`,
       name: trimmed,
       category: draftCategory.trim() || "自訂",
       tone: draftTone,
       description: draftDesc.trim(),
+      ...(Object.keys(effects).length > 0 ? { effects } : {}),
     };
     if (draftIconUrl) entry.iconUrl = draftIconUrl;
     else entry.iconKey = draftIconKey;
@@ -770,8 +964,18 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
       ? customStatuses.map((c) => (c.name === editingCustomName ? entry : c))
       : [...customStatuses, entry];
 
-    if (JSON.stringify(nextList).length > 10000) {
-      showToast("自訂狀態圖示總容量過大，請改用向量圖騰或圖庫連結");
+    if (getUtf8ByteLength(nextList) > 6500) {
+      showToast("自訂狀態總容量已達安全上限 (6.5KB)，請改用向量圖騰");
+      return;
+    }
+
+    const currentRoomMeta = await OBR.room.getMetadata();
+    const projectedBytes = getUtf8ByteLength({
+      ...currentRoomMeta,
+      [getPluginId(CUSTOM_STATUSES_ID)]: nextList,
+    });
+    if (projectedBytes > 14500) {
+      showToast("房間共享上限將超過 16KB，請精簡狀態圖示後再儲存");
       return;
     }
 
@@ -781,6 +985,10 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
     setDraftName("");
     setDraftDesc("");
     setDraftIconUrl("");
+    setDraftRollEffects([]);
+    setDraftAcMod(0);
+    setDraftSpeedMod(0);
+    setDraftTempHp(0);
     showToast("已儲存自訂狀態");
   };
 
@@ -826,8 +1034,8 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
       try {
         const parsed = JSON.parse(ev.target?.result as string);
         if (!Array.isArray(parsed)) return;
-        if (JSON.stringify(parsed).length > 10000) {
-          showToast("匯入檔案容量超過上限");
+        if (getUtf8ByteLength(parsed) > 6500) {
+          showToast("匯入檔案容量超過安全上限 (6.5KB)");
           return;
         }
         setCustomStatuses(parsed);
@@ -845,8 +1053,9 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
 
   const combinedStatuses = useMemo(
     () => [
-      ...DEFAULT_STATUSES.map((s) => ({ ...s, isCustom: false })),
+      ...DEFAULT_STATUSES.map((s) => ({ ...s, id: undefined as string | undefined, isCustom: false })),
       ...customStatuses.map((c) => ({
+        id: c.id || c.name,
         name: c.name,
         conditionId: undefined,
         tone: (c.tone || "control") as StatusTone,
@@ -854,6 +1063,7 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
         iconUrl: c.iconUrl,
         category: c.category || "自訂",
         description: c.description || "",
+        effects: c.effects,
         isCustom: true,
       })),
     ],
@@ -891,7 +1101,7 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
         height: "100vh",
         display: "flex",
         flexDirection: "column",
-        bgcolor: "#1e2235",
+        bgcolor: "#222639",
         color: "#f8fafc",
         overflow: "hidden",
       }}
@@ -1319,6 +1529,186 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
                     className="w-full rounded-full bg-black/35 border border-white/15 px-3 py-1.5 text-xs text-white outline-none focus:border-[#bb99ff]"
                   />
 
+                  {/* Mechanical Roll & Stat Effects */}
+                  <Box
+                    sx={{
+                      p: 1.2,
+                      borderRadius: 2.5,
+                      bgcolor: "rgba(187,153,255,0.07)",
+                      border: "1px solid rgba(187,153,255,0.26)",
+                    }}
+                  >
+                    <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.85}>
+                      <Typography sx={{ fontSize: 11, fontWeight: 900, color: "#d8b4fe" }}>
+                        效果與擲骰加值（同步角色卡與 3D 骰子）
+                      </Typography>
+                      <Button
+                        size="small"
+                        startIcon={<AddRoundedIcon sx={{ fontSize: 14 }} />}
+                        onClick={() => {
+                          playClickSound();
+                          setDraftRollEffects((prev) => [
+                            ...prev,
+                            {
+                              id: `re_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                              target: "skill_perception",
+                              flatBonus: 1,
+                              bonusDice: "",
+                              rollMode: "none",
+                            },
+                          ]);
+                        }}
+                        sx={{
+                          borderRadius: 99,
+                          fontSize: 10.5,
+                          fontWeight: 800,
+                          px: 1.25,
+                          py: 0.25,
+                          bgcolor: "rgba(187,153,255,0.2)",
+                          color: "#e9d5ff",
+                          "&:hover": { bgcolor: "rgba(187,153,255,0.34)" },
+                        }}
+                      >
+                        新增項目
+                      </Button>
+                    </Stack>
+
+                    <Stack spacing={0.75}>
+                      {draftRollEffects.map((row) => {
+                        const cycleMode = () => {
+                          playClickSound();
+                          const nextMode =
+                            row.rollMode === "none"
+                              ? "advantage"
+                              : row.rollMode === "advantage"
+                              ? "disadvantage"
+                              : "none";
+                          setDraftRollEffects((prev) =>
+                            prev.map((x) => (x.id === row.id ? { ...x, rollMode: nextMode } : x))
+                          );
+                        };
+                        return (
+                          <Stack
+                            key={row.id}
+                            direction="row"
+                            spacing={0.55}
+                            alignItems="center"
+                            sx={{
+                              p: 0.65,
+                              borderRadius: 2,
+                              bgcolor: "rgba(0,0,0,0.25)",
+                              border: "1px solid rgba(255,255,255,0.08)",
+                            }}
+                          >
+                            <FrostedRollTargetSelect
+                              value={row.target}
+                              onChange={(nextTarget) =>
+                                setDraftRollEffects((prev) =>
+                                  prev.map((x) => (x.id === row.id ? { ...x, target: nextTarget } : x))
+                                )
+                              }
+                            />
+                            <input
+                              type="number"
+                              value={row.flatBonus === 0 ? "" : row.flatBonus}
+                              onChange={(e) => {
+                                const v = Number(e.target.value) || 0;
+                                setDraftRollEffects((prev) =>
+                                  prev.map((x) => (x.id === row.id ? { ...x, flatBonus: v } : x))
+                                );
+                              }}
+                              placeholder="±加值"
+                              className="w-14 rounded-full bg-[#191d2e] border border-white/15 px-2 py-1 text-center text-[11px] font-mono font-bold text-white outline-none focus:border-[#bb99ff]"
+                            />
+                            <input
+                              type="text"
+                              value={row.bonusDice}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                setDraftRollEffects((prev) =>
+                                  prev.map((x) => (x.id === row.id ? { ...x, bonusDice: v } : x))
+                                );
+                              }}
+                              placeholder="1d4"
+                              className="w-16 rounded-full bg-[#191d2e] border border-white/15 px-2 py-1 text-center text-[11px] font-mono font-bold text-white outline-none focus:border-[#bb99ff]"
+                            />
+                            <Button
+                              size="small"
+                              onClick={cycleMode}
+                              sx={{
+                                minWidth: 44,
+                                px: 1,
+                                py: 0.35,
+                                borderRadius: 99,
+                                fontSize: 10.5,
+                                fontWeight: 900,
+                                bgcolor:
+                                  row.rollMode === "advantage"
+                                    ? "rgba(52,211,153,0.22)"
+                                    : row.rollMode === "disadvantage"
+                                    ? "rgba(251,113,133,0.22)"
+                                    : "rgba(255,255,255,0.08)",
+                                color:
+                                  row.rollMode === "advantage"
+                                    ? "#6ee7b7"
+                                    : row.rollMode === "disadvantage"
+                                    ? "#fda4af"
+                                    : "rgba(255,255,255,0.7)",
+                                border:
+                                  row.rollMode === "advantage"
+                                    ? "1px solid rgba(52,211,153,0.45)"
+                                    : row.rollMode === "disadvantage"
+                                    ? "1px solid rgba(251,113,133,0.45)"
+                                    : "1px solid rgba(255,255,255,0.12)",
+                              }}
+                            >
+                              {row.rollMode === "advantage"
+                                ? "優勢"
+                                : row.rollMode === "disadvantage"
+                                ? "劣勢"
+                                : "無"}
+                            </Button>
+                            <IconButton
+                              size="small"
+                              onClick={() => {
+                                playClickSound();
+                                setDraftRollEffects((prev) => prev.filter((x) => x.id !== row.id));
+                              }}
+                              sx={{ p: 0.35, color: "rgba(255,255,255,0.45)", "&:hover": { color: "#f87171" } }}
+                            >
+                              <DeleteOutlineRoundedIcon sx={{ fontSize: 16 }} />
+                            </IconButton>
+                          </Stack>
+                        );
+                      })}
+
+                      <Stack direction="row" spacing={0.65} alignItems="center">
+                        <input
+                          type="number"
+                          value={draftAcMod || ""}
+                          onChange={(e) => setDraftAcMod(Number(e.target.value) || 0)}
+                          placeholder="AC 加減"
+                          className="flex-1 min-w-0 rounded-full bg-[#191d2e] border border-white/15 px-2.5 py-1 text-center text-[11px] font-mono font-bold text-white outline-none focus:border-[#bb99ff]"
+                        />
+                        <input
+                          type="number"
+                          value={draftSpeedMod || ""}
+                          onChange={(e) => setDraftSpeedMod(Number(e.target.value) || 0)}
+                          placeholder="速度(呎)"
+                          className="flex-1 min-w-0 rounded-full bg-[#191d2e] border border-white/15 px-2.5 py-1 text-center text-[11px] font-mono font-bold text-white outline-none focus:border-[#bb99ff]"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          value={draftTempHp || ""}
+                          onChange={(e) => setDraftTempHp(Math.max(0, Number(e.target.value) || 0))}
+                          placeholder="臨時HP"
+                          className="flex-1 min-w-0 rounded-full bg-[#191d2e] border border-white/15 px-2.5 py-1 text-center text-[11px] font-mono font-bold text-white outline-none focus:border-[#bb99ff]"
+                        />
+                      </Stack>
+                    </Stack>
+                  </Box>
+
                   <Stack direction="row" justifyContent="flex-end" spacing={1}>
                     {editingCustomName && (
                       <Button
@@ -1328,6 +1718,10 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
                           setDraftName("");
                           setDraftDesc("");
                           setDraftIconUrl("");
+                          setDraftRollEffects([]);
+                          setDraftAcMod(0);
+                          setDraftSpeedMod(0);
+                          setDraftTempHp(0);
                         }}
                         sx={{ borderRadius: 99, fontSize: 11, color: "rgba(255,255,255,0.6)" }}
                       >
@@ -1355,13 +1749,22 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
                 </Stack>
               </Box>
 
-              {customStatuses.map((c) => (
-                <Box key={c.name} sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", p: 1, borderRadius: 2, bgcolor: "rgba(255,255,255,0.04)" }}>
-                  <Stack direction="row" alignItems="center" spacing={1}>
+              {customStatuses.map((c) => {
+                const effTags = formatStatusEffectsTags(c.effects, c.name);
+                return (
+                <Box key={c.name} sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", p: 1, borderRadius: 2, bgcolor: "rgba(255,255,255,0.04)", gap: 1 }}>
+                  <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0 }}>
                     <StatusIcon iconKey={c.iconKey} iconUrl={c.iconUrl} tone={c.tone || "control"} size={15} showFrame={true} />
-                    <Typography sx={{ fontSize: 12, fontWeight: "bold" }}>{c.name}</Typography>
+                    <Box sx={{ minWidth: 0 }}>
+                      <Typography sx={{ fontSize: 12, fontWeight: "bold" }} noWrap>{c.name}</Typography>
+                      {effTags.length > 0 && (
+                        <Typography sx={{ fontSize: 10, color: "#d8b4fe" }} noWrap>
+                          {effTags.join(" · ")}
+                        </Typography>
+                      )}
+                    </Box>
                   </Stack>
-                  <Stack direction="row" spacing={0.5}>
+                  <Stack direction="row" spacing={0.5} sx={{ flexShrink: 0 }}>
                     <IconButton
                       size="small"
                       onClick={() => {
@@ -1373,6 +1776,20 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
                         setDraftIconKey(c.iconKey || "sparkle");
                         setDraftIconUrl(c.iconUrl || "");
                         setDraftDesc(c.description || "");
+                        setDraftRollEffects(
+                          Array.isArray(c.effects?.rollEffects)
+                            ? c.effects!.rollEffects.map((re, idx) => ({
+                                id: `re_${idx}_${Date.now().toString(36)}`,
+                                target: re.target || "all_d20",
+                                flatBonus: re.flatBonus || 0,
+                                bonusDice: re.bonusDice || "",
+                                rollMode: re.rollMode || "none",
+                              }))
+                            : []
+                        );
+                        setDraftAcMod(c.effects?.acMod || 0);
+                        setDraftSpeedMod(c.effects?.speedMod || 0);
+                        setDraftTempHp(c.effects?.tempHp || 0);
                       }}
                       sx={{ color: "rgba(255,255,255,0.6)", "&:hover": { color: "white" } }}
                     >
@@ -1383,7 +1800,8 @@ const groupedCasterOptions = useMemo<CasterMenuGroup[]>(() => {
                     </IconButton>
                   </Stack>
                 </Box>
-              ))}
+              );
+              })}
             </Stack>
           </Box>
         ) : (

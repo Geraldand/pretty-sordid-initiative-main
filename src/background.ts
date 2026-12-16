@@ -5,7 +5,19 @@ import { focusItem } from "./helpers/findItem";
 import {
   extractCharacterSnapshot,
   clearLinkedConcentrationStatuses,
+  STATUS_EXPIRY_CHANNEL,
+  StatusExpiryEntry,
+  storeLatestStatusExpiry,
 } from "./helpers/characterSheetBridge";
+import { STATUS_EXPIRY_TOAST_ID } from "./hud/StatusExpiryToast";
+import {
+  RANDOM_PICK_CHANNEL,
+  RANDOM_PICK_TOAST_ID,
+  RandomPickPayload,
+  storeLatestRandomPick,
+} from "./helpers/randomPickerStore";
+import { handleSetRoundNumberMessage } from "./helpers/broadcastRoundImplementation";
+import { updateRoundCount } from "./helpers/metadataHelpers";
 import { getBoundTokenId } from "./helpers/roomCollabStore";
 import {
   SLIDESHOW_MODAL_ID,
@@ -324,6 +336,67 @@ OBR.onReady(() => {
     currentPlayerId = player.id;
   });
 
+  // Centralized round-number sync handler (avoids duplicate writes across sub-modals)
+  handleSetRoundNumberMessage((data) => {
+    if (currentRole === "GM") {
+      updateRoundCount(data.roundNumber, () => {});
+    }
+  });
+
+  // Open non-dismissible (except X button) right-sidebar roulette popover for everyone on random pick
+  OBR.broadcast.onMessage(RANDOM_PICK_CHANNEL, (event) => {
+    const msg = event.data as { type?: string; payload?: RandomPickPayload } | undefined;
+    if (!msg || msg.type !== "RANDOM_PICK_START" || !msg.payload) return;
+
+    storeLatestRandomPick(msg.payload);
+    const candCount = msg.payload.candidates?.length || 0;
+    const drawCount = msg.payload.drawCount || 1;
+    const extraAvatarRows = candCount > 7 ? 38 : 0;
+    const extraWinnerHeight = drawCount > 2 ? 32 : 0;
+    const popHeight = Math.min(310, 212 + extraAvatarRows + extraWinnerHeight);
+
+    OBR.popover
+      .open({
+        id: RANDOM_PICK_TOAST_ID,
+        url: "/src/action/action.html?randompick=true",
+        width: 326,
+        height: popHeight,
+        disableClickAway: true,
+        hidePaper: true,
+        anchorOrigin: { horizontal: "RIGHT", vertical: "TOP" },
+        transformOrigin: { horizontal: "RIGHT", vertical: "TOP" },
+      })
+      .catch(() => {});
+  });
+
+  // Notify player with a compact right-sidebar toast when any status on their bound character expires
+  OBR.broadcast.onMessage(STATUS_EXPIRY_CHANNEL, (event) => {
+    const payload = event.data as { type?: string; entries?: StatusExpiryEntry[] } | undefined;
+    if (!payload || payload.type !== "STATUS_EXPIRED" || !Array.isArray(payload.entries)) return;
+    if (currentRole === "GM") return;
+
+    const myTokenId = getBoundTokenId();
+    if (!myTokenId) return;
+
+    const matched = payload.entries.filter((e) => e && e.tokenId === myTokenId && e.statuses.length > 0);
+    if (matched.length === 0) return;
+
+    storeLatestStatusExpiry(matched);
+    playSwitchSound();
+    OBR.popover
+      .open({
+        id: STATUS_EXPIRY_TOAST_ID,
+        url: "/src/action/action.html?statusexpiry=true",
+        width: 312,
+        height: 112,
+        disableClickAway: true,
+        hidePaper: true,
+        anchorOrigin: { horizontal: "RIGHT", vertical: "TOP" },
+        transformOrigin: { horizontal: "RIGHT", vertical: "TOP" },
+      })
+      .catch(() => {});
+  });
+
   OBR.broadcast.onMessage("rodeo.owlbear.dice/initiative-result", (event) => {
     if (currentRole !== "GM") return;
     const payload = event.data as { tokenId?: string; total?: number } | undefined;
@@ -393,11 +466,14 @@ OBR.onReady(() => {
         const chapters = await loadChaptersFromIDB(true);
         const publicOnly = chapters.filter((c) => c.unlocked);
         if (publicOnly.length > 0) {
-          await sendSlideshowBroadcast({
-            type: "SLIDESHOW_SYNC_LIBRARY",
-            chapters: publicOnly,
-            targetPlayerIds: payload.requesterId ? [payload.requesterId] : ["ALL"],
-          });
+          await sendSlideshowBroadcast(
+            {
+              type: "SLIDESHOW_SYNC_LIBRARY",
+              chapters: publicOnly,
+              targetPlayerIds: payload.requesterId ? [payload.requesterId] : ["ALL"],
+            },
+            "REMOTE"
+          );
         }
         return;
       }

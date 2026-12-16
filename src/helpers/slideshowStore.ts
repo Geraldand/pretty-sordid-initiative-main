@@ -19,8 +19,36 @@ const IDB_CAST_ROSTER_KEY = "gm_cast_roster_global";
 const IDB_CUSTOM_STYLES_KEY = "gm_custom_style_presets_global";
 const IDB_MAP_SCRIPTS_KEY = "gm_map_cutscene_scripts_global";
 const IDB_MAP_CUSTOM_PRESETS_KEY = "gm_map_custom_presets_global";
+const IDB_MAP_ACTOR_LIBRARY_KEY = "gm_map_actor_library_global";
 
-const CHUNK_SIZE = 3800;
+const MAX_BROADCAST_CHUNK_BYTES = 9200;
+const utf8Encoder = new TextEncoder();
+
+function splitByUtf8Bytes(str: string, maxBytes: number): string[] {
+  if (utf8Encoder.encode(str).length <= maxBytes) return [str];
+  const chunks: string[] = [];
+  let offset = 0;
+  const approxChars = Math.max(256, Math.floor(maxBytes / 3));
+  while (offset < str.length) {
+    let end = Math.min(str.length, offset + approxChars);
+    if (end < str.length) {
+      const code = str.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    let slice = str.slice(offset, end);
+    while (utf8Encoder.encode(slice).length > maxBytes && end > offset + 1) {
+      end = offset + Math.max(1, Math.floor((end - offset) * 0.75));
+      if (end < str.length) {
+        const code = str.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+      }
+      slice = str.slice(offset, end);
+    }
+    chunks.push(slice);
+    offset = end;
+  }
+  return chunks;
+}
 
 export type SpeakerPosition = "left" | "center" | "right";
 export type SlideLayout = "vn" | "cinematic" | "letter" | "cg" | "banner";
@@ -614,8 +642,11 @@ function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+let cachedSlideshowDbPromise: Promise<IDBDatabase> | null = null;
+
 function openSlideshowDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (cachedSlideshowDbPromise) return cachedSlideshowDbPromise;
+  cachedSlideshowDbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -623,9 +654,19 @@ function openSlideshowDB(): Promise<IDBDatabase> {
         db.createObjectStore(IDB_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        cachedSlideshowDbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      cachedSlideshowDbPromise = null;
+      reject(req.error);
+    };
   });
+  return cachedSlideshowDbPromise;
 }
 
 async function idbGet<T>(key: string): Promise<T | null> {
@@ -750,27 +791,21 @@ export function saveLocalChapters(isGM: boolean, chapters: SlideshowChapter[]): 
 
 export function saveUnlockedChapterForPlayer(chapter: SlideshowChapter): void {
   const unlockedChapter: SlideshowChapter = { ...chapter, unlocked: true };
-  loadChaptersFromIDB(false).then((existing) => {
-    const idx = existing.findIndex((c) => c.id === chapter.id);
-    const next =
-      idx !== -1
-        ? existing.map((c) => (c.id === chapter.id ? unlockedChapter : c))
-        : [unlockedChapter, ...existing];
-    savePlayerChaptersToIDB(next);
-  });
-  const localExisting = loadLocalChapters(false);
-  const idx = localExisting.findIndex((c) => c.id === chapter.id);
-  const nextLocal =
-    idx !== -1
-      ? localExisting.map((c) => (c.id === chapter.id ? unlockedChapter : c))
-      : [unlockedChapter, ...localExisting];
-  saveLocalChapters(false, nextLocal);
+  loadChaptersFromIDB(false)
+    .then((existing) => {
+      const idx = existing.findIndex((c) => c.id === chapter.id);
+      const next =
+        idx !== -1
+          ? existing.map((c) => (c.id === chapter.id ? unlockedChapter : c))
+          : [unlockedChapter, ...existing];
+      return savePlayerChaptersToIDB(next);
+    })
+    .catch(() => {});
 }
 
 export function savePlayerLibrary(publicChapters: SlideshowChapter[]): void {
   const safeList = publicChapters.filter((c) => c.unlocked);
   savePlayerChaptersToIDB(safeList).catch(() => {});
-  saveLocalChapters(false, safeList);
 }
 
 export function saveLiveSession(session: LiveSlideshowSession | null): void {
@@ -792,22 +827,29 @@ export function loadLiveSession(): LiveSlideshowSession | null {
   }
 }
 
-export async function sendSlideshowBroadcast(payload: Record<string, any>): Promise<void> {
+export async function sendSlideshowBroadcast(
+  payload: Record<string, any>,
+  destination: "ALL" | "REMOTE" | "LOCAL" = "ALL"
+): Promise<void> {
   const serialized = JSON.stringify(payload);
-  if (serialized.length <= CHUNK_SIZE) {
-    await OBR.broadcast.sendMessage(SLIDESHOW_CHANNEL, { __single: true, data: serialized }, { destination: "ALL" });
+  if (utf8Encoder.encode(serialized).length <= MAX_BROADCAST_CHUNK_BYTES) {
+    await OBR.broadcast.sendMessage(
+      SLIDESHOW_CHANNEL,
+      { __single: true, data: serialized },
+      { destination }
+    );
     return;
   }
 
+  const chunks = splitByUtf8Bytes(serialized, MAX_BROADCAST_CHUNK_BYTES);
   const messageId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const total = Math.ceil(serialized.length / CHUNK_SIZE);
+  const total = chunks.length;
 
   for (let index = 0; index < total; index++) {
-    const chunk = serialized.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE);
     await OBR.broadcast.sendMessage(
       SLIDESHOW_CHANNEL,
-      { __isChunk: true, messageId, index, total, chunk },
-      { destination: "ALL" }
+      { __isChunk: true, messageId, index, total, chunk: chunks[index] },
+      { destination }
     );
     if (index < total - 1) await wait(12);
   }
@@ -1033,6 +1075,30 @@ export interface MapBeatTokenCue {
   visualEffect?: SlidePortraitEffect;
 }
 
+export interface TheaterActorLibraryEntry {
+  id: string;
+  name: string;
+  imageUrl: string;
+  width: number;
+  height: number;
+  dpi?: number;
+  scale?: number;
+  category?: string;
+}
+
+export interface TheaterVirtualActor {
+  id: string;
+  libraryId?: string;
+  name: string;
+  imageUrl: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotation?: number;
+  visible: boolean;
+}
+
 export interface MapCutsceneBeat {
   id: string;
   label: string;
@@ -1076,6 +1142,7 @@ export interface MapCutsceneBeat {
   frameOverlay: SlideFrameOverlay;
   impact?: SlideImpact;
   tokenCues: MapBeatTokenCue[];
+  virtualActors?: TheaterVirtualActor[];
   spellCues?: MapSpellCue[];
 }
 
@@ -1133,6 +1200,8 @@ export interface MapTheaterState {
       visualEffect?: SlidePortraitEffect;
     }
   >;
+  virtualActors?: TheaterVirtualActor[];
+  virtualOnly?: boolean;
   updatedAt: number;
 }
 
@@ -1284,6 +1353,15 @@ export async function loadCustomMapPresetsFromIDB(): Promise<MapDirectorPreset[]
 export async function saveCustomMapPresetsToIDB(presets: MapDirectorPreset[]): Promise<void> {
   await idbSet(IDB_MAP_CUSTOM_PRESETS_KEY, presets);
 }
+
+export async function loadMapActorLibraryFromIDB(): Promise<TheaterActorLibraryEntry[]> {
+  const saved = await idbGet<TheaterActorLibraryEntry[]>(IDB_MAP_ACTOR_LIBRARY_KEY);
+  return Array.isArray(saved) ? saved : [];
+}
+
+export async function saveMapActorLibraryToIDB(actors: TheaterActorLibraryEntry[]): Promise<void> {
+  await idbSet(IDB_MAP_ACTOR_LIBRARY_KEY, actors);
+}
 // Store lightweight broadcast beacon under 250 bytes in room metadata for lock, pause, and refresh recovery
 export async function setLiveTheaterBeacon(beacon: LiveTheaterBeacon | null): Promise<void> {
   if (!beacon) {
@@ -1316,24 +1394,13 @@ export function parseLiveTheaterBeacon(meta: Record<string, any>): LiveTheaterBe
   };
 }
 
-// Open theater modal in a focused 16:9 ratio sized neatly within the player viewport
+// Open player broadcast modal full-screen across the entire browser viewport for cinematic cutscenes
 export async function openAdaptiveTheaterModal(modalId: string, query: string): Promise<void> {
-  const [vw, vh] = await Promise.all([
-    OBR.viewport.getWidth(),
-    OBR.viewport.getHeight(),
-  ]);
-  const maxH = Math.max(440, Math.floor(vh * 0.84));
-  const maxW = Math.max(660, Math.floor(vw * 0.78));
-  const idealW = Math.floor((maxH * 16) / 9);
-  const width = Math.min(maxW, Math.max(660, idealW));
-  const height = Math.min(maxH, Math.max(430, Math.floor((width * 9) / 16)));
-
   await OBR.modal.open({
     id: modalId,
     url: `/src/action/action.html?${query}`,
-    width,
-    height,
-    fullScreen: false,
+    fullScreen: true,
+    hideBackdrop: false,
   });
 }
 

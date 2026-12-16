@@ -8,6 +8,81 @@ const SHEET_ACTIONS_ID = "com.yourname.character-sheet-extension/actions";
 const SHEET_TRACKERS_ID = "com.yourname.character-sheet-extension/trackers";
 const SHEET_SLOTS_ID = "com.yourname.character-sheet-extension/spellSlots";
 export const SHEET_REST_CHANNEL = "com.yourname.character-sheet-extension/rest-events";
+export const STATUS_EXPIRY_CHANNEL = "com.pretty-initiative/status-events";
+const STATUS_EXPIRY_STORAGE_KEY = "pretty-sordid-initiative/latest-status-expiry";
+
+export interface StatusExpiryEntry {
+  tokenId: string;
+  tokenName: string;
+  statuses: string[];
+  reason: "round" | "time" | "concentration" | "removed";
+}
+
+export function storeLatestStatusExpiry(entries: StatusExpiryEntry[]): void {
+  try {
+    localStorage.setItem(
+      STATUS_EXPIRY_STORAGE_KEY,
+      JSON.stringify({ ts: Date.now(), entries })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function readLatestStatusExpiry(): StatusExpiryEntry[] {
+  try {
+    const raw = localStorage.getItem(STATUS_EXPIRY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed?.entries) ? parsed.entries : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function broadcastStatusExpiryEvents(entries: StatusExpiryEntry[]): Promise<void> {
+  const cleaned = entries.filter((e) => e.tokenId && e.statuses.length > 0);
+  if (cleaned.length === 0) return;
+  try {
+    await OBR.broadcast.sendMessage(
+      STATUS_EXPIRY_CHANNEL,
+      { type: "STATUS_EXPIRED", entries: cleaned, ts: Date.now() },
+      { destination: "ALL" }
+    );
+  } catch {
+    // Ignore broadcast failure
+  }
+}
+
+export async function applyStatusTempHpIfNeeded(
+  tokenIds: string[],
+  tempHp: number | undefined,
+  statusName: string
+): Promise<void> {
+  const gain = Math.round(Number(tempHp) || 0);
+  if (gain <= 0 || tokenIds.length === 0) return;
+  await OBR.scene.items.updateItems(tokenIds, (items) => {
+    for (const item of items) {
+      const meta = (item.metadata[SHEET_META_ID] as Record<string, any>) || {};
+      const curTemp = Number(meta["temporary health"] ?? meta.tempHealth ?? 0);
+      if (gain >= curTemp) {
+        meta["temporary health"] = gain;
+        meta.tempHpSource = statusName;
+        item.metadata[SHEET_META_ID] = meta;
+      }
+    }
+  });
+}
+
+export async function recoverCharacterFromDeathSaveNat20(tokenId: string): Promise<void> {
+  await OBR.scene.items.updateItems([tokenId], (items) => {
+    if (items.length === 0) return;
+    const meta = (items[0].metadata[SHEET_META_ID] as Record<string, any>) || {};
+    meta["health"] = 1;
+    meta.deathSaves = { successes: 0, failures: 0 };
+    items[0].metadata[SHEET_META_ID] = meta;
+  });
+}
 
 export interface TurnEconomyState {
   action: boolean;
@@ -250,7 +325,7 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
   const hp = Number(rawMeta["health"] ?? rawMeta["hit points"] ?? 0);
   const maxHp = Number(rawMeta["max health"] ?? rawMeta.maxHealth ?? rawMeta["max hit points"] ?? 0);
   const tempHp = Number(rawMeta["temporary health"] ?? rawMeta.tempHealth ?? rawMeta["temporary hit points"] ?? 0);
-  const ac = Number(rawMeta["armor class"] ?? rawMeta.armorClass ?? 10);
+  const baseAc = Number(rawMeta["armor class"] ?? rawMeta.armorClass ?? 10);
   const heroicInspiration = Boolean(rawMeta.heroicInspiration);
   const sheetCategory = String(rawMeta.sheetCategory || "uncategorized");
   const sheetPermission = (rawMeta.sheetPermission || "edit") as CharacterSheetSnapshot["sheetPermission"];
@@ -271,6 +346,7 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
     .map((s) => String(s.name));
 
   let activeFormName: string | null = null;
+  let activeFormCfg: any = null;
   const formConditionImmunities: string[] = [];
 
   for (const act of actions) {
@@ -282,12 +358,20 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
           ? [act.formConfig]
           : [];
       const activeCfg = configs.find((c: any) => c.id === act.activeFormId) || configs[0];
+      activeFormCfg = activeCfg || null;
       activeFormName = activeCfg?.formName || act.name || "變身中";
       if (Array.isArray(activeCfg?.conditionImmunities)) {
         formConditionImmunities.push(...activeCfg.conditionImmunities);
       }
       break;
     }
+  }
+
+  let effectiveAc = baseAc;
+  if (activeFormCfg && activeFormCfg.acMode === "override" && activeFormCfg.acValue !== undefined) {
+    effectiveAc = Number(activeFormCfg.acValue) || baseAc;
+  } else if (activeFormCfg && activeFormCfg.acMode === "bonus" && activeFormCfg.acValue) {
+    effectiveAc += Number(activeFormCfg.acValue) || 0;
   }
 
   const conditionImmunities = Array.from(
@@ -306,7 +390,8 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
   const applyBonuses = (bonuses: any[]) => {
     for (const rule of bonuses) {
       const val = Number(rule.value) || 0;
-      if (rule.target === "initiative") initExtra += val;
+      if (rule.target === "ac") effectiveAc += val;
+      else if (rule.target === "initiative") initExtra += val;
       else if (rule.target === "all_saves") allSavesExtra += val;
       else if (rule.target === "all_skills") allSkillsExtra += val;
       else if (rule.target === "skill" && rule.skillKey) {
@@ -319,7 +404,8 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
   };
 
   for (const act of actions) {
-    if (act.isPassiveActive !== false && Array.isArray(act.passiveBonuses)) {
+    const isActActive = act.hasFormSwitch ? Boolean(act.isFormActive) : act.isPassiveActive !== false;
+    if (isActActive && Array.isArray(act.passiveBonuses)) {
       applyBonuses(act.passiveBonuses);
     }
   }
@@ -329,6 +415,19 @@ export function extractCharacterSnapshot(item: Item): CharacterSheetSnapshot {
       applyBonuses(sp.passiveBonuses);
     }
   }
+
+  // Include active timed status AC modifiers so displayed AC matches actual Character Sheet AC
+  const initMeta = metadata[getPluginId("metadata")] as { statuses?: TokenStatus[] } | undefined;
+  if (Array.isArray(initMeta?.statuses)) {
+    for (const st of initMeta.statuses) {
+      if (st.duration === 0) continue;
+      const acMod = Number(st.effects?.acMod);
+      if (Number.isFinite(acMod) && acMod !== 0) {
+        effectiveAc += acMod;
+      }
+    }
+  }
+  const ac = effectiveAc;
 
   const saveBonuses: Record<string, number> = {};
   for (const ab of ["str", "dex", "con", "int", "wis", "cha"]) {
@@ -404,15 +503,22 @@ export async function clearLinkedConcentrationStatuses(casterId: string): Promis
   const initKey = getPluginId("metadata");
   const allItems = await OBR.scene.items.getItems();
   const affectedIds: string[] = [];
+  const expiryByToken: StatusExpiryEntry[] = [];
   let removedTotal = 0;
 
   for (const item of allItems) {
     const meta = item.metadata[initKey] as { statuses?: TokenStatus[] } | undefined;
     if (!meta || !Array.isArray(meta.statuses)) continue;
-    const countLinked = meta.statuses.filter((s) => s.linkedCasterId === casterId).length;
-    if (countLinked > 0) {
+    const linkedStatuses = meta.statuses.filter((s) => s.linkedCasterId === casterId);
+    if (linkedStatuses.length > 0) {
       affectedIds.push(item.id);
-      removedTotal += countLinked;
+      removedTotal += linkedStatuses.length;
+      expiryByToken.push({
+        tokenId: item.id,
+        tokenName: (item as any).text?.plainText || item.name || "單位",
+        statuses: linkedStatuses.map((s) => s.name),
+        reason: "concentration",
+      });
     }
   }
 
@@ -426,6 +532,7 @@ export async function clearLinkedConcentrationStatuses(casterId: string): Promis
         meta.statuses = meta.statuses.filter((s) => s.linkedCasterId !== casterId);
       }
     });
+    await broadcastStatusExpiryEvents(expiryByToken);
     return removedTotal;
   } catch {
     return 0;
@@ -483,12 +590,13 @@ export async function advanceTimeOnAllTokenStatuses(minutes: number): Promise<st
   const allItems = await OBR.scene.items.getItems();
   const affectedIds: string[] = [];
   const expiredNotices: string[] = [];
+  const expiryEntries: StatusExpiryEntry[] = [];
 
   for (const item of allItems) {
     const meta = item.metadata[initKey] as { statuses?: TokenStatus[] } | undefined;
     if (!meta || !Array.isArray(meta.statuses)) continue;
-    const hasMinuteStatus = meta.statuses.some((s) => s.unit === "minute" && s.duration > 0);
-    if (hasMinuteStatus) affectedIds.push(item.id);
+    const hasTimedStatus = meta.statuses.some((s) => s.duration > 0);
+    if (hasTimedStatus) affectedIds.push(item.id);
   }
 
   if (affectedIds.length === 0) return [];
@@ -499,22 +607,58 @@ export async function advanceTimeOnAllTokenStatuses(minutes: number): Promise<st
       if (!meta || !Array.isArray(meta.statuses)) continue;
       const actorName = (item as any).text?.plainText || item.name || "單位";
       const kept: TokenStatus[] = [];
+      const expiredOnThisToken: string[] = [];
 
       for (const st of meta.statuses) {
-        if (st.unit === "minute" && st.duration > 0) {
-          const nextDur = st.duration - minutes;
-          if (nextDur <= 0) {
-            expiredNotices.push(`${actorName} 的 ${st.name}`);
+        if (st.duration > 0) {
+          const rawUnit = String(st.unit || "round");
+          if (rawUnit === "minute" || rawUnit === "minutes") {
+            const nextDur = st.duration - minutes;
+            if (nextDur <= 0) {
+              expiredNotices.push(`${actorName} 的 ${st.name}`);
+              expiredOnThisToken.push(st.name);
+            } else {
+              kept.push({ ...st, unit: "minute", duration: nextDur });
+            }
+          } else if (rawUnit === "hour" || rawUnit === "hours") {
+            const remMin = st.duration * 60 - minutes;
+            if (remMin <= 0) {
+              expiredNotices.push(`${actorName} 的 ${st.name}`);
+              expiredOnThisToken.push(st.name);
+            } else if (remMin % 60 === 0) {
+              kept.push({ ...st, unit: "hour" as any, duration: remMin / 60 });
+            } else {
+              kept.push({ ...st, unit: "minute", duration: remMin });
+            }
           } else {
-            kept.push({ ...st, duration: nextDur });
+            // D&D 5e: 1 minute = 10 rounds
+            const nextRounds = st.duration - minutes * 10;
+            if (nextRounds <= 0) {
+              expiredNotices.push(`${actorName} 的 ${st.name}`);
+              expiredOnThisToken.push(st.name);
+            } else {
+              kept.push({ ...st, duration: nextRounds });
+            }
           }
         } else {
           kept.push(st);
         }
       }
+      if (expiredOnThisToken.length > 0) {
+        expiryEntries.push({
+          tokenId: item.id,
+          tokenName: actorName,
+          statuses: expiredOnThisToken,
+          reason: "time",
+        });
+      }
       meta.statuses = kept;
     }
   });
+
+  if (expiryEntries.length > 0) {
+    await broadcastStatusExpiryEvents(expiryEntries);
+  }
 
   return expiredNotices;
 }

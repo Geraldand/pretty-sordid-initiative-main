@@ -322,15 +322,13 @@ function SpawnedEffectUnit({
           unitPx
         );
         if (wrapRef.current) {
-          wrapRef.current.style.left = `${sample.x}px`;
-          wrapRef.current.style.top = `${sample.y}px`;
           const rot =
             sample.tangentDeg !== undefined && Math.abs(motion.spinSpeed ?? 0) < 0.1
               ? sample.tangentDeg
               : item.rotation + sample.rotDelta;
           const sx = item.scaleX * sample.scaleMult;
           const sy = item.scaleY * sample.scaleMult;
-          wrapRef.current.style.transform = `rotate(${rot}deg) scale(${sx}, ${sy})`;
+          wrapRef.current.style.transform = `translate3d(${sample.x.toFixed(1)}px, ${sample.y.toFixed(1)}px, 0) rotate(${rot.toFixed(2)}deg) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
         }
         if (elapsed < animDur) {
           rafRef.current = requestAnimationFrame(step);
@@ -364,10 +362,11 @@ function SpawnedEffectUnit({
       ref={wrapRef}
       sx={{
         position: "absolute",
-        left: item.x,
-        top: item.y,
+        left: 0,
+        top: 0,
         transformOrigin: "0 0",
-        transform: `rotate(${item.rotation}deg) scale(${item.scaleX}, ${item.scaleY})`,
+        transform: `translate3d(${item.x}px, ${item.y}px, 0) rotate(${item.rotation}deg) scale(${item.scaleX}, ${item.scaleY})`,
+        willChange: "transform",
         pointerEvents: "none",
         zIndex: 47,
       }}

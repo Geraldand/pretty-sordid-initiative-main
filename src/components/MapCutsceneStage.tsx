@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, useMemo } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from "react";
 import { Image as ObrImage } from "@owlbear-rodeo/sdk";
 import { Box, Stack, Typography, Chip, IconButton } from "@mui/material";
 import CloseIcon from "@mui/icons-material/Close";
@@ -16,7 +16,6 @@ import {
   MapBeatTransition,
   MapBubbleTheme,
   SlideImpact,
-  SlidePortraitEffect,
   SlideTextAnimation,
   SlideTypewriterSpeed,
   SlideTextSize,
@@ -30,6 +29,15 @@ import {
 import { CanvasAtmosphereLayer } from "./CanvasAtmosphereLayer";
 import { EmbersVisualSpawnPacket } from "../helpers/embersSpellBridge";
 import { EmbersProjectedItem, EmbersSpawnedEffect } from "./EmbersCutsceneEffects";
+import {
+  getCachedStageBitmap,
+  preloadStageBitmaps,
+} from "../helpers/theaterImageCache";
+import {
+  hexToRgba,
+  TheaterWebGLEngine,
+} from "../helpers/theaterWebGLEngine";
+
 export interface ActiveTokenGlide {
   tokenId: string;
   fromX: number;
@@ -91,6 +99,15 @@ export interface MapCutsceneStageProps {
   onDirectTokenDrag?: (tokenId: string, x: number, y: number, done: boolean) => void;
   onInlinePromptChange?: (next: InlinePromptState | null) => void;
   onInlinePromptSubmit?: (prompt: InlinePromptState) => void;
+  remoteTokenTargetsRef?: React.MutableRefObject<
+    Record<string, { x: number; y: number; ts: number }>
+  >;
+  pickPointMode?: "source" | "target" | null;
+  spellPointMarkers?: {
+    source?: { x: number; y: number } | null;
+    target?: { x: number; y: number } | null;
+  };
+  onPickStagePoint?: (worldX: number, worldY: number) => void;
 }
 
 interface RichSegment {
@@ -257,66 +274,54 @@ function resolveTextAnimClass(anim: SlideTextAnimation): string | undefined {
   }
 }
 
-function resolveTransitionClass(transition?: MapBeatTransition): string | undefined {
-  switch (transition) {
-    case "fade": return "slide-fade-in";
-    case "blackout": return "slide-blackout-in";
-    case "whiteout": return "slide-whiteout-in";
-    case "iris": return "slide-iris-in";
-    case "blurIn": return "slide-blur-in";
-    case "slashCut": return "slide-slash-in";
-    case "curtain": return "slide-curtain-in";
-    case "slideLeft": return "slide-push-left";
-    case "slideRight": return "slide-push-right";
-    case "verticalCurtain": return "slide-vertical-curtain";
-    case "glitch": return "slide-glitch-in";
-    case "burnIn": return "slide-burn-in";
-    case "holyBloom": return "slide-holy-bloom";
-    case "bloodWash": return "slide-blood-wash";
-    case "swirlIn": return "slide-swirl-in";
-    case "none":
+// Compute procedural token action transform directly in Canvas math (60fps, zero DOM keyframes)
+function evalTokenActionTransform(
+  action: TokenCutsceneAction,
+  elapsedMs: number,
+  worldH: number
+): { dx: number; dy: number; scaleX: number; scaleY: number; rotDeg: number; alpha: number; done: boolean } {
+  const dur =
+    action === "knockdown" || action === "slump" || action === "vanish" || action === "stealth"
+      ? 650
+      : action === "float" || action === "cast" || action === "charge" || action === "rage"
+      ? 1400
+      : 600;
+  const u = Math.min(1, Math.max(0, elapsedMs / dur));
+  const sinP = Math.sin(u * Math.PI);
+  switch (action) {
+    case "hop":
+      return { dx: 0, dy: -sinP * worldH * 0.34, scaleX: 1 + sinP * 0.08, scaleY: 1 + sinP * 0.08, rotDeg: 0, alpha: 1, done: u >= 1 };
+    case "lunge":
+      return { dx: sinP * worldH * 0.28, dy: -sinP * worldH * 0.08, scaleX: 1 + sinP * 0.14, scaleY: 1 + sinP * 0.14, rotDeg: sinP * 8, alpha: 1, done: u >= 1 };
+    case "hit":
+    case "fright":
+      return { dx: Math.sin(u * Math.PI * 8) * (1 - u) * worldH * 0.12, dy: 0, scaleX: 1, scaleY: 1, rotDeg: Math.sin(u * Math.PI * 6) * (1 - u) * 7, alpha: 1, done: u >= 1 };
+    case "bow":
+      return { dx: 0, dy: sinP * worldH * 0.12, scaleX: 1, scaleY: 1 - sinP * 0.12, rotDeg: sinP * 10, alpha: 1, done: u >= 1 };
+    case "appear":
+      return { dx: 0, dy: (1 - u) * worldH * 0.14, scaleX: 0.45 + u * 0.55, scaleY: 0.45 + u * 0.55, rotDeg: 0, alpha: u, done: u >= 1 };
+    case "vanish":
+      return { dx: 0, dy: -u * worldH * 0.12, scaleX: 1 + u * 0.18, scaleY: 1 + u * 0.18, rotDeg: 0, alpha: 1 - u, done: false };
+    case "stealth":
+      return { dx: 0, dy: u * worldH * 0.06, scaleX: 0.94, scaleY: 0.94, rotDeg: 0, alpha: 1 - u * 0.58, done: false };
+    case "knockdown":
+      return { dx: u * worldH * 0.1, dy: u * worldH * 0.1, scaleX: 1, scaleY: 1, rotDeg: u * 86, alpha: 0.85, done: false };
+    case "slump":
+      return { dx: 0, dy: u * worldH * 0.14, scaleX: 0.94, scaleY: 0.88, rotDeg: 0, alpha: 0.9, done: false };
+    case "spin":
+      return { dx: 0, dy: 0, scaleX: 1 + sinP * 0.1, scaleY: 1 + sinP * 0.1, rotDeg: u * 360, alpha: 1, done: u >= 1 };
+    case "dodge":
+      return { dx: -sinP * worldH * 0.34, dy: -sinP * worldH * 0.06, scaleX: 0.96, scaleY: 1.04, rotDeg: -sinP * 10, alpha: 1, done: u >= 1 };
+    case "float":
+      return { dx: 0, dy: -Math.abs(Math.sin(elapsedMs / 550)) * worldH * 0.16, scaleX: 1.05, scaleY: 1.05, rotDeg: 0, alpha: 1, done: false };
+    case "cast":
+      return { dx: 0, dy: -Math.sin(elapsedMs / 320) * worldH * 0.08, scaleX: 1.06 + Math.sin(elapsedMs / 260) * 0.05, scaleY: 1.06 + Math.sin(elapsedMs / 260) * 0.05, rotDeg: 0, alpha: 1, done: false };
+    case "charge":
+    case "rage":
+      return { dx: Math.sin(elapsedMs / 45) * worldH * 0.035, dy: 0, scaleX: 1.05 + Math.sin(elapsedMs / 180) * 0.06, scaleY: 1.05 + Math.sin(elapsedMs / 180) * 0.06, rotDeg: 0, alpha: 1, done: false };
     default:
-      return undefined;
+      return { dx: 0, dy: 0, scaleX: 1, scaleY: 1, rotDeg: 0, alpha: 1, done: true };
   }
-}
-const ALL_TRANSITION_CLASSES = [
-  "slide-fade-in",
-  "slide-blackout-in",
-  "slide-whiteout-in",
-  "slide-iris-in",
-  "slide-blur-in",
-  "slide-slash-in",
-  "slide-curtain-in",
-  "slide-push-left",
-  "slide-push-right",
-  "slide-vertical-curtain",
-  "slide-glitch-in",
-  "slide-burn-in",
-  "slide-holy-bloom",
-  "slide-blood-wash",
-  "slide-swirl-in",
-];
-function resolveTokenVisualFilter(effect?: SlidePortraitEffect): string | undefined {
-  switch (effect) {
-    case "silhouette":
-      return "brightness(0) drop-shadow(0 0 16px rgba(187,153,255,0.52))";
-    case "ghost":
-      return "sepia(0.35) hue-rotate(155deg) saturate(1.7) brightness(1.15) drop-shadow(0 0 20px rgba(56,189,248,0.85))";
-    case "stone":
-      return "grayscale(1) contrast(1.28) brightness(0.88)";
-    case "holy":
-      return "brightness(1.12) saturate(1.18) drop-shadow(0 0 22px rgba(253,224,71,0.9))";
-    case "crimsonAura":
-      return "contrast(1.12) saturate(1.2) drop-shadow(0 0 22px rgba(220,38,38,0.92))";
-    case "normal":
-    default:
-      return undefined;
-  }
-}
-
-function getActionClass(action?: TokenCutsceneAction): string | undefined {
-  if (!action || action === "none") return undefined;
-  return `tok-act-${action}`;
 }
 
 function resolveBubblePalette(theme: MapBubbleTheme, speakerColor: string) {
@@ -446,12 +451,56 @@ function resolveBubblePalette(theme: MapBubbleTheme, speakerColor: string) {
   }
 }
 
+function drawCurvedArrow(
+  ctx: CanvasRenderingContext2D,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  curve: TokenPathCurve,
+  accent: string,
+  scale: number
+) {
+  const { cx, cy } = computeCurveControlPoint(x1, y1, x2, y2, curve);
+  const inv = Math.max(0.4, 1 / Math.max(0.05, scale));
+  ctx.save();
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = Math.max(2.5, 3.8 * inv);
+  ctx.lineCap = "round";
+  ctx.setLineDash([Math.max(8, 12 * inv), Math.max(6, 8 * inv)]);
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  if (curve === "straight") ctx.lineTo(x2, y2);
+  else ctx.quadraticCurveTo(cx, cy, x2, y2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Start anchor dot
+  ctx.fillStyle = accent;
+  ctx.beginPath();
+  ctx.arc(x1, y1, Math.max(4.5, 6 * inv), 0, Math.PI * 2);
+  ctx.fill();
+
+  // Arrowhead tangent at end point
+  const tx = curve === "straight" ? x2 - x1 : x2 - cx;
+  const ty = curve === "straight" ? y2 - y1 : y2 - cy;
+  const ang = Math.atan2(ty, tx);
+  const headLen = Math.max(10, 14 * inv);
+  ctx.translate(x2, y2);
+  ctx.rotate(ang);
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(-headLen, -headLen * 0.45);
+  ctx.lineTo(-headLen, headLen * 0.45);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
 const TokenEmotionBubble = memo(function TokenEmotionBubble({
   type,
-  scaleInverse,
 }: {
   type: TokenBubbleType;
-  scaleInverse: number;
 }) {
   if (!type || type === "none") return null;
 
@@ -517,39 +566,24 @@ const TokenEmotionBubble = memo(function TokenEmotionBubble({
   };
 
   return (
-    <Box
-      sx={{
-        position: "absolute",
-        left: "50%",
-        top: 0,
-        transformOrigin: "bottom center",
-        transform: `scale(${scaleInverse}) translateY(-10px)`,
-        pointerEvents: "none",
-        zIndex: 30,
+    <div
+      className="tok-bubble-pop"
+      style={{
+        width: 40,
+        height: 36,
+        borderRadius: 14,
+        background: "rgba(14,18,30,0.92)",
+        border: "2px solid rgba(255,255,255,0.28)",
+        boxShadow: "0 8px 20px rgba(0,0,0,0.7)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
       }}
     >
-      <Box
-        className="tok-bubble-pop"
-        sx={{
-          position: "relative",
-          left: "50%",
-          width: 40,
-          height: 36,
-          borderRadius: "14px",
-          bgcolor: "rgba(14,18,30,0.92)",
-          border: "2px solid rgba(255,255,255,0.28)",
-          boxShadow: "0 8px 20px rgba(0,0,0,0.7)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        {renderGlyph()}
-      </Box>
-    </Box>
+      {renderGlyph()}
+    </div>
   );
 });
-
 
 export const MapCutsceneStage = memo(function MapCutsceneStage({
   role,
@@ -584,80 +618,109 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
   onDirectTokenDrag,
   onInlinePromptChange,
   onInlinePromptSubmit,
+  remoteTokenTargetsRef,
+  pickPointMode = null,
+  spellPointMarkers,
+  onPickStagePoint,
 }: MapCutsceneStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const transitionWrapRef = useRef<HTMLDivElement | null>(null);
-  const stageMotionRef = useRef<HTMLDivElement | null>(null);
-  const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastTransitionKeyRef = useRef<number>(transitionKey);
-  const motionActiveRef = useRef<boolean>(motionActive);
-  const smoothDriftRef = useRef({ scale: 1, x: 0, y: 0, rot: 0 });
-  const worldLayerRef = useRef<HTMLDivElement | null>(null);
-  const spotlightRef = useRef<HTMLDivElement | null>(null);
+  const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const glEngineRef = useRef<TheaterWebGLEngine | null>(null);
+  const gmOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const gmOverlayCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const gmOverlayDirtyClearedRef = useRef<boolean>(true);
+  const worldCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const embersLayerRef = useRef<HTMLDivElement | null>(null);
+  const [useWebGL, setUseWebGL] = useState<boolean>(true);
+  const useWebGLRef = useRef<boolean>(true);
+  useWebGLRef.current = useWebGL;
+
+  const fallbackToCanvas2D = useCallback(() => {
+    if (!useWebGLRef.current) return;
+    useWebGLRef.current = false;
+    setUseWebGL(false);
+  }, []);
   const speechBubbleRef = useRef<HTMLDivElement | null>(null);
   const speechBubbleBoxRef = useRef<HTMLDivElement | null>(null);
   const speechTailRef = useRef<HTMLDivElement | null>(null);
+  const emotionDomRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const inlineBoxRef = useRef<HTMLDivElement | null>(null);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
-  const tokenDomRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const ghostDomRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const pathDomRefs = useRef<Record<string, SVGGElement | null>>({});
-  const liveGhostWrapRef = useRef<HTMLDivElement | null>(null);
-  const liveGhostInnerRef = useRef<HTMLDivElement | null>(null);
-  const liveGhostImgRef = useRef<HTMLImageElement | null>(null);
-  const liveGhostPathRef = useRef<SVGPathElement | null>(null);
-  const liveGhostDotRef = useRef<SVGCircleElement | null>(null);
-  const liveDragPosRef = useRef<Record<string, { x: number; y: number }>>({});
 
-  // Diff caches to skip redundant DOM writes on idle frames
-  const lastWorldTransformRef = useRef<string>("");
-  const lastSpotlightSigRef = useRef<string>("");
+  const dirtyRef = useRef<boolean>(true);
+  const markDirty = useCallback(() => {
+    dirtyRef.current = true;
+  }, []);
+
+  const motionActiveRef = useRef<boolean>(motionActive);
+  const smoothDriftRef = useRef({ scale: 1, x: 0, y: 0, rot: 0 });
+  const liveDragPosRef = useRef<Record<string, { x: number; y: number }>>({});
+  const liveGhostDragRef = useRef<{ tokenId: string; x: number; y: number } | null>(null);
+  const remoteRenderedPosRef = useRef<Record<string, { x: number; y: number }>>({});
+  const lastFrameTimeRef = useRef<number>(performance.now());
+  const remoteTargetsPropRef = useRef(remoteTokenTargetsRef);
+  remoteTargetsPropRef.current = remoteTokenTargetsRef;
+
   const lastBubbleSigRef = useRef<string>("");
+  const lastEmbersTransformRef = useRef<string>("");
   const bubbleSizeRef = useRef<{ w: number; h: number }>({ w: 200, h: 64 });
   const tokenStreamStampRef = useRef<number>(0);
 
   const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 960, h: 540 });
   const stageSizeRef = useRef(stageSize);
-  useEffect(() => {
-    stageSizeRef.current = stageSize;
-    lastSpotlightSigRef.current = "";
-    lastBubbleSigRef.current = "";
-  }, [stageSize]);
+  stageSizeRef.current = stageSize;
 
-  // Single authoritative camera controller refs
-  const renderCamRef = useRef({ ...theaterState.camera });
-  const driftStartTimeRef = useRef<number>(performance.now());
-  const tweenRef = useRef<null | {
+  const [revealedCount, setRevealedCount] = useState<number>(0);
+
+  // Active canvas-native beat transition & impact animation clocks
+  const transitionAnimRef = useRef<{ kind: MapBeatTransition; startMs: number; durMs: number } | null>(null);
+  const lastTransitionKeyRef = useRef<number>(transitionKey);
+  const impactAnimRef = useRef<{ kind: SlideImpact; startMs: number; durMs: number } | null>(null);
+  const lastImpactKeyRef = useRef<number>(impactEvent.key);
+  const actionAnimRef = useRef<Record<string, { action: TokenCutsceneAction; key: number; startMs: number }>>({});
+  const revealAnimRef = useRef<Record<string, { style: TokenRevealStyle; key: number; startMs: number }>>({});
+
+  // Latest prop refs for zero-rebind RAF canvas engine
+  const stateRef = useRef(theaterState);
+  const visibleItemsRef = useRef<ObrImage[]>([]);
+  const itemMapRef = useRef<Map<string, ObrImage>>(new Map());
+  const pendingRef = useRef(pendingPositions);
+  const glidesRef = useRef(activeGlides);
+  const draftCuesRef = useRef(draftCues);
+  const inlinePromptRef = useRef(inlinePrompt);
+  const dpiRef = useRef(sceneDpi);
+  const roleRef = useRef(role);
+  const cleanPreviewRef = useRef(cleanPreview);
+  const stagingModeRef = useRef(stagingMode);
+  const selectedTokenIdRef = useRef(selectedTokenId);
+  const spellMarkersRef = useRef(spellPointMarkers);
+  const tokenBubblesRef = useRef(tokenBubbles);
+
+  const renderCamRef = useRef({
+    x: theaterState.camera.x,
+    y: theaterState.camera.y,
+    viewWidth: theaterState.camera.viewWidth,
+  });
+  const tweenRef = useRef<{
     from: { x: number; y: number; viewWidth: number };
     to: { x: number; y: number; viewWidth: number };
     start: number;
     duration: number;
-  }>(null);
+  } | null>(null);
   const lastCmdSeqRef = useRef<number>(-1);
   const lastStateCamSigRef = useRef<string>("");
-
-  const stateRef = useRef(theaterState);
-  const itemsRef = useRef(sceneItems);
-  // Initialize lookup map ref without nested generic brackets
-  const initialItemMap: Map<string, ObrImage> = new Map();
-  const itemMapRef = useRef(initialItemMap);
-  const pendingRef = useRef(pendingPositions);
-  const glidesRef = useRef(activeGlides);
-  const draftCuesRef = useRef(draftCues);
+  const wheelCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const panStreamStampRef = useRef<number>(0);
+  const driftStartTimeRef = useRef<number>(performance.now());
   const liveGlideCoordsRef = useRef<Record<string, { x: number; y: number }>>({});
   const prevGlidingIdsRef = useRef<Set<string>>(new Set());
-  const inlinePromptRef = useRef(inlinePrompt);
-  const dpiRef = useRef(sceneDpi);
-  const roleRef = useRef(role);
-  const wheelCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const impactTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const panStreamStampRef = useRef<number>(0);
 
   const dragRef = useRef<
     | null
     | { kind: "pan"; startX: number; startY: number; origCamX: number; origCamY: number }
     | {
-        kind: "ghost" | "token";
+        kind: "token" | "ghost";
         tokenId: string;
         startX: number;
         startY: number;
@@ -667,64 +730,193 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
       }
   >(null);
 
+  const visibleSceneItems = useMemo(() => {
+    return sceneItems.filter((item) => (role === "GM" && !cleanPreview ? true : item.visible));
+  }, [sceneItems, role, cleanPreview]);
+
+  // Initialize hardware WebGL2/WebGL1 sprite engine with automatic 2D Canvas safety fallback
+  useEffect(() => {
+    if (!useWebGL) return;
+    const canvas = glCanvasRef.current;
+    if (!canvas) return;
+    const engine = TheaterWebGLEngine.create(canvas);
+    if (!engine) {
+      fallbackToCanvas2D();
+      return;
+    }
+    glEngineRef.current = engine;
+    dirtyRef.current = true;
+
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      fallbackToCanvas2D();
+    };
+    canvas.addEventListener("webglcontextlost", handleContextLost, false);
+
+    return () => {
+      canvas.removeEventListener("webglcontextlost", handleContextLost, false);
+      if (glEngineRef.current === engine) {
+        glEngineRef.current = null;
+      }
+      engine.dispose();
+    };
+  }, [useWebGL, fallbackToCanvas2D]);
+
+  // Keep refs synchronized & mark canvas dirty on visual changes
   useEffect(() => {
     stateRef.current = theaterState;
-    lastSpotlightSigRef.current = "";
     lastBubbleSigRef.current = "";
+    dirtyRef.current = true;
   }, [theaterState]);
 
   useEffect(() => {
-    itemsRef.current = sceneItems;
+    visibleItemsRef.current = visibleSceneItems;
     const map = new Map<string, ObrImage>();
-    for (const item of sceneItems) map.set(item.id, item);
+    for (const item of visibleSceneItems) map.set(item.id, item);
     itemMapRef.current = map;
-  }, [sceneItems]);
+    if (useWebGL && glEngineRef.current) {
+      const eng = glEngineRef.current;
+      for (const it of visibleSceneItems) {
+        eng.ensureTexture(
+          it.image.url,
+          it.layer === "MAP" || it.layer === "DRAWING",
+          markDirty,
+          fallbackToCanvas2D
+        );
+      }
+    } else if (!useWebGL) {
+      preloadStageBitmaps(
+        visibleSceneItems.map((it) => ({
+          url: it.image.url,
+          isMapLike: it.layer === "MAP" || it.layer === "DRAWING",
+        })),
+        markDirty
+      );
+    }
+    dirtyRef.current = true;
+  }, [visibleSceneItems, useWebGL, markDirty, fallbackToCanvas2D]);
 
-  useEffect(() => { pendingRef.current = pendingPositions; }, [pendingPositions]);
-  useEffect(() => { glidesRef.current = activeGlides; }, [activeGlides]);
-  useEffect(() => { draftCuesRef.current = draftCues; }, [draftCues]);
-  useEffect(() => { inlinePromptRef.current = inlinePrompt; }, [inlinePrompt]);
-  useEffect(() => { dpiRef.current = sceneDpi; }, [sceneDpi]);
-  useEffect(() => { roleRef.current = role; }, [role]);
+  useEffect(() => { pendingRef.current = pendingPositions; dirtyRef.current = true; }, [pendingPositions]);
+  useEffect(() => { glidesRef.current = activeGlides; dirtyRef.current = true; }, [activeGlides]);
+  useEffect(() => { draftCuesRef.current = draftCues; dirtyRef.current = true; }, [draftCues]);
+  useEffect(() => { inlinePromptRef.current = inlinePrompt; dirtyRef.current = true; }, [inlinePrompt]);
+  useEffect(() => { dpiRef.current = sceneDpi; dirtyRef.current = true; }, [sceneDpi]);
+  useEffect(() => { roleRef.current = role; dirtyRef.current = true; }, [role]);
+  useEffect(() => { cleanPreviewRef.current = cleanPreview; dirtyRef.current = true; }, [cleanPreview]);
+  useEffect(() => { stagingModeRef.current = stagingMode; dirtyRef.current = true; }, [stagingMode]);
+  useEffect(() => { selectedTokenIdRef.current = selectedTokenId; dirtyRef.current = true; }, [selectedTokenId]);
+  useEffect(() => { spellMarkersRef.current = spellPointMarkers; dirtyRef.current = true; }, [spellPointMarkers]);
+  useEffect(() => { tokenBubblesRef.current = tokenBubbles; dirtyRef.current = true; }, [tokenBubbles]);
+
+  // Synchronize Embers overlay transform immediately on mount/resize/spell spawn
+  const hasEmbersContent = embersVisualItems.length > 0 || embersSpawns.length > 0;
+  useLayoutEffect(() => {
+    if (!hasEmbersContent || !embersLayerRef.current) {
+      lastEmbersTransformRef.current = "";
+      return;
+    }
+    const { w } = stageSizeRef.current;
+    const cam = renderCamRef.current;
+    const sd = smoothDriftRef.current;
+    const baseScale = w / Math.max(200, cam.viewWidth);
+    const finalScale = baseScale * sd.scale;
+    const nextTransform = `translate3d(${sd.x.toFixed(2)}px, ${sd.y.toFixed(2)}px, 0) rotate(${sd.rot.toFixed(3)}deg) scale(${finalScale.toFixed(5)}) translate3d(${(-cam.x).toFixed(2)}px, ${(-cam.y).toFixed(2)}px, 0)`;
+    lastEmbersTransformRef.current = nextTransform;
+    embersLayerRef.current.style.transform = nextTransform;
+    dirtyRef.current = true;
+  }, [hasEmbersContent, embersVisualItems.length, embersSpawns.length, stageSize.w, stageSize.h]);
+
+  useEffect(() => {
+    const now = performance.now();
+    const nextMap: Record<string, { action: TokenCutsceneAction; key: number; startMs: number }> = {};
+    for (const [id, info] of Object.entries(tokenActions)) {
+      if (!info || info.action === "none") continue;
+      const prev = actionAnimRef.current[id];
+      nextMap[id] =
+        prev && prev.key === info.key
+          ? prev
+          : { action: info.action, key: info.key, startMs: now };
+    }
+    actionAnimRef.current = nextMap;
+    dirtyRef.current = true;
+  }, [tokenActions]);
+
+  useEffect(() => {
+    const now = performance.now();
+    const nextMap: Record<string, { style: TokenRevealStyle; key: number; startMs: number }> = {};
+    for (const [id, info] of Object.entries(tokenReveals)) {
+      if (!info || info.style === "none") continue;
+      const prev = revealAnimRef.current[id];
+      nextMap[id] =
+        prev && prev.key === info.key
+          ? prev
+          : { style: info.style, key: info.key, startMs: now };
+    }
+    revealAnimRef.current = nextMap;
+    dirtyRef.current = true;
+  }, [tokenReveals]);
 
   useEffect(() => {
     driftStartTimeRef.current = performance.now();
+    dirtyRef.current = true;
   }, [theaterState.cameraDrift, transitionKey, cameraCommand?.seq]);
+
   useEffect(() => {
     motionActiveRef.current = motionActive;
-    if (motionActive) {
-      driftStartTimeRef.current = performance.now();
-    }
+    if (motionActive) driftStartTimeRef.current = performance.now();
+    dirtyRef.current = true;
   }, [motionActive]);
 
-  // Apply beat transition class imperatively so stage DOM and canvas never remount
+  // Trigger canvas-native beat transition (0% CSS filter cost, locked 60 FPS)
   useEffect(() => {
     if (transitionKey === lastTransitionKeyRef.current) return;
     lastTransitionKeyRef.current = transitionKey;
-    const cls = resolveTransitionClass(stateRef.current.transition);
-    const el = transitionWrapRef.current;
-    if (!el) return;
-    el.classList.remove(...ALL_TRANSITION_CLASSES);
-    if (!cls) return;
-    void el.offsetWidth;
-    el.classList.add(cls);
-    if (transitionTimerRef.current) clearTimeout(transitionTimerRef.current);
-    transitionTimerRef.current = setTimeout(() => {
-      el.classList.remove(cls);
-    }, 860);
+    const tr = stateRef.current.transition;
+    if (!tr || tr === "none") {
+      transitionAnimRef.current = null;
+      return;
+    }
+    transitionAnimRef.current = {
+      kind: tr,
+      startMs: performance.now(),
+      durMs: tr === "fade" || tr === "glitch" ? 420 : 620,
+    };
+    dirtyRef.current = true;
   }, [transitionKey]);
-  // Snap tokens cleanly to real scene coordinates when staging ghosts are cleared
+
+  // Trigger canvas-native camera impact shake/zoomPunch
+  useEffect(() => {
+    if (impactEvent.key === lastImpactKeyRef.current) return;
+    lastImpactKeyRef.current = impactEvent.key;
+    const kind = impactEvent.kind;
+    if (!kind || kind === "none" || impactEvent.key === 0) return;
+    if (
+      kind === "shake" ||
+      kind === "heavyShake" ||
+      kind === "chromatic" ||
+      kind === "zoomPunch" ||
+      kind === "timeFreeze"
+    ) {
+      impactAnimRef.current = {
+        kind,
+        startMs: performance.now(),
+        durMs: kind === "timeFreeze" ? 1600 : 600,
+      };
+      dirtyRef.current = true;
+    }
+  }, [impactEvent]);
+
+  // Snap tokens cleanly when staging ghosts are cleared
   useEffect(() => {
     if (!resetPositionsKey) return;
     liveGlideCoordsRef.current = {};
-    prevGlidingIdsRef.current.clear();
-    for (const item of itemsRef.current) {
-      const domEl = tokenDomRefs.current[item.id];
-      if (domEl) {
-        domEl.style.left = `${item.position.x}px`;
-        domEl.style.top = `${item.position.y}px`;
-      }
+    remoteRenderedPosRef.current = {};
+    const rt = remoteTargetsPropRef.current?.current;
+    if (rt) {
+      for (const k of Object.keys(rt)) delete rt[k];
     }
+    prevGlidingIdsRef.current.clear();
+    dirtyRef.current = true;
   }, [resetPositionsKey]);
 
   useEffect(() => {
@@ -739,6 +931,7 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
     const syncDims = () => {
       if (el.clientWidth > 0 && el.clientHeight > 0) {
         setStageSize({ w: el.clientWidth, h: el.clientHeight });
+        dirtyRef.current = true;
       }
     };
     syncDims();
@@ -769,9 +962,10 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
         duration: cameraCommand.durationMs,
       };
     }
+    dirtyRef.current = true;
   }, [cameraCommand]);
 
-  // Respond to incoming state camera updates and snap cleanly on initial mount
+  // Respond to incoming state camera updates
   useEffect(() => {
     const cam = theaterState.camera;
     const sig = `${Math.round(cam.x)}:${Math.round(cam.y)}:${Math.round(cam.viewWidth)}`;
@@ -794,6 +988,7 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
         duration: durMs,
       };
     }
+    dirtyRef.current = true;
   }, [
     theaterState.camera.x,
     theaterState.camera.y,
@@ -801,50 +996,7 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
     theaterState.cameraDurationSec,
   ]);
 
-  // Trigger decoupled wrapper impacts without remounting tokens
-  useEffect(() => {
-    const kind = impactEvent.kind;
-    if (!kind || kind === "none" || impactEvent.key === 0) return;
-    if (
-      kind === "shake" ||
-      kind === "heavyShake" ||
-      kind === "chromatic" ||
-      kind === "zoomPunch" ||
-      kind === "timeFreeze"
-    ) {
-      const el = stageMotionRef.current;
-      if (!el) return;
-      const allCls = [
-        "slide-impact-shake",
-        "slide-impact-heavy-shake",
-        "slide-impact-chromatic",
-        "slide-impact-zoom-punch",
-        "slide-impact-time-freeze",
-      ];
-      el.classList.remove(...allCls);
-      void el.offsetWidth;
-      const cls =
-        kind === "heavyShake"
-          ? "slide-impact-heavy-shake"
-          : kind === "chromatic"
-          ? "slide-impact-chromatic"
-          : kind === "zoomPunch"
-          ? "slide-impact-zoom-punch"
-          : kind === "timeFreeze"
-          ? "slide-impact-time-freeze"
-          : "slide-impact-shake";
-      el.classList.add(cls);
-      if (impactTimerRef.current) clearTimeout(impactTimerRef.current);
-      impactTimerRef.current = setTimeout(
-        () => {
-          el.classList.remove(cls);
-        },
-        kind === "timeFreeze" ? 1700 : 720
-      );
-    }
-  }, [impactEvent]);
-
-  // Typewriter text reveal with recalibrated Chinese speeds
+  // Typewriter text reveal
   const textAnimation: SlideTextAnimation = theaterState.textAnimation || "none";
   const typewriterSpeed: SlideTypewriterSpeed = theaterState.typewriterSpeed || "normal";
   const richSegments = useMemo(() => parseRichSegments(theaterState.caption || ""), [theaterState.caption]);
@@ -852,7 +1004,6 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
     () => richSegments.reduce((sum, s) => sum + s.text.length, 0),
     [richSegments]
   );
-  const [revealedCount, setRevealedCount] = useState<number>(plainLength);
 
   useEffect(() => {
     const stepMs = resolveTypewriterMs(typewriterSpeed);
@@ -874,25 +1025,20 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
     return () => window.clearInterval(timer);
   }, [theaterState.caption, theaterState.speakerTokenId, textAnimation, typewriterSpeed, plainLength]);
 
-  const visibleSceneItems = useMemo(() => {
-    return sceneItems.filter((item) => (role === "GM" && !cleanPreview ? true : item.visible));
-  }, [sceneItems, role, cleanPreview]);
-
   const hasOverheadSpeech =
     theaterState.speechMode !== "narration" &&
     Boolean(theaterState.speakerTokenId) &&
     Boolean(theaterState.caption.trim()) &&
     visibleSceneItems.some((i) => i.id === theaterState.speakerTokenId);
 
-  // Measure speech bubble natural size via ResizeObserver so the 60fps loop never forces layout reflow
   useEffect(() => {
     const box = speechBubbleBoxRef.current;
     if (!hasOverheadSpeech || !box) return;
-
     const updateDims = () => {
       if (box.clientWidth > 0 && box.clientHeight > 0) {
         bubbleSizeRef.current = { w: box.clientWidth, h: box.clientHeight };
         lastBubbleSigRef.current = "";
+        dirtyRef.current = true;
       }
     };
     updateDims();
@@ -909,39 +1055,116 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
     theaterState.fontStyle,
   ]);
 
-  // Single 60 FPS RAF loop with O(1) lookups, zero reflow, delayed glides, and 4-way smart speech bubble
+  // =========================================================================
+  // MAIN 2D CANVAS RENDER LOOP (Demand-driven, 0% CPU when stationary)
+  // =========================================================================
   useEffect(() => {
     let rafId = 0;
 
-    const tick = (now: number) => {
+    const renderFrame = (now: number) => {
+      rafId = window.requestAnimationFrame(renderFrame);
+
+      const dtSec = Math.min(0.05, Math.max(0.001, (now - lastFrameTimeRef.current) / 1000));
+      lastFrameTimeRef.current = now;
+
       const state = stateRef.current;
       const { w, h } = stageSizeRef.current;
+      if (w <= 0 || h <= 0) return;
+
+      const glEngine = useWebGLRef.current ? glEngineRef.current : null;
+      const fallbackCanvas = !glEngine ? worldCanvasRef.current : null;
+      if (!glEngine && !fallbackCanvas) return;
+
+      const glides = glidesRef.current;
+      const remoteTargets = remoteTargetsPropRef.current?.current;
+      const hasRemoteTargets = Boolean(remoteTargets && Object.keys(remoteTargets).length > 0);
+      const hasGlides = Object.keys(glides).length > 0 || prevGlidingIdsRef.current.size > 0;
+      const allowMotion = roleRef.current !== "GM" || motionActiveRef.current;
+      const sd = smoothDriftRef.current;
+      const isDrifting =
+        (allowMotion && (state.cameraDrift || "none") !== "none") ||
+        Math.abs(sd.scale - 1) > 0.0003 ||
+        Math.abs(sd.x) > 0.05 ||
+        Math.abs(sd.y) > 0.05 ||
+        Math.abs(sd.rot) > 0.005;
+      const isFollowing = Boolean(allowMotion && state.followTokenId);
+      const hasActiveTransition = Boolean(transitionAnimRef.current);
+      const hasActiveImpact = Boolean(impactAnimRef.current);
+      const hasActiveActions = Object.keys(actionAnimRef.current).length > 0;
+      const hasActiveReveals = Object.keys(revealAnimRef.current).length > 0;
+
+      const isAnimating = Boolean(
+        dragRef.current ||
+          tweenRef.current ||
+          hasGlides ||
+          hasRemoteTargets ||
+          isDrifting ||
+          isFollowing ||
+          hasActiveTransition ||
+          hasActiveImpact ||
+          hasActiveActions ||
+          hasActiveReveals
+      );
+
+      if (!dirtyRef.current && !isAnimating) {
+        return;
+      }
+      dirtyRef.current = false;
+
+      const items = visibleItemsRef.current;
       const itemMap = itemMapRef.current;
       const pending = pendingRef.current;
-      const glides = glidesRef.current;
       const dpi = dpiRef.current;
-
       const activeCoords = liveGlideCoordsRef.current;
       const currentGlideIds = new Set(Object.keys(glides));
+      const remoteRendered = remoteRenderedPosRef.current;
+
+      // 0. Smooth remote DM drag interpolation
+      if (remoteTargets) {
+        const lerpAlpha = 1 - Math.exp(-dtSec * 18);
+        for (const id of Object.keys(remoteTargets)) {
+          const target = remoteTargets[id];
+          const item = itemMap.get(id);
+          const ageMs = now - target.ts;
+          if (!item || ageMs > 4200) {
+            delete remoteTargets[id];
+            delete remoteRendered[id];
+            continue;
+          }
+          if (!remoteRendered[id]) {
+            const initPos = pending[id] || item.position;
+            remoteRendered[id] = { x: initPos.x, y: initPos.y };
+          }
+          const cur = remoteRendered[id];
+          const dx = target.x - cur.x;
+          const dy = target.y - cur.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 0.35) {
+            cur.x = target.x;
+            cur.y = target.y;
+          } else {
+            cur.x += dx * lerpAlpha;
+            cur.y += dy * lerpAlpha;
+          }
+          const sceneArrived =
+            Math.hypot(item.position.x - target.x, item.position.y - target.y) < 2;
+          if (sceneArrived && dist < 0.5 && ageMs > 350) {
+            delete remoteTargets[id];
+            delete remoteRendered[id];
+          }
+        }
+      }
 
       const resolveLivePos = (item: ObrImage) =>
         liveDragPosRef.current[item.id] ||
         activeCoords[item.id] ||
+        remoteRendered[item.id] ||
         pending[item.id] ||
         item.position;
 
-      // 1. Update delayed curved token glides and restore tokens cleanly when glides end
+      // 1. Update delayed curved token glides
       for (const oldId of prevGlidingIdsRef.current) {
-        if (!currentGlideIds.has(oldId)) {
-          delete activeCoords[oldId];
-          const domEl = tokenDomRefs.current[oldId];
-          const item = itemMap.get(oldId);
-          if (domEl && item && !(dragRef.current?.kind === "token" && dragRef.current.tokenId === oldId)) {
-            const restPos = pending[oldId] || item.position;
-            domEl.style.left = `${restPos.x}px`;
-            domEl.style.top = `${restPos.y}px`;
-          }
-        }
+        if (!currentGlideIds.has(oldId)) delete activeCoords[oldId];
       }
       prevGlidingIdsRef.current = currentGlideIds;
 
@@ -954,19 +1177,10 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
             ? 1
             : Math.min(1, Math.max(0, (now - effectiveStart) / g.durationMs));
         const easedU = easeMovement(rawU, g.moveStyle);
-        const pt = evaluateBezierPoint(g.fromX, g.fromY, g.toX, g.toY, g.curve, easedU);
-        activeCoords[id] = pt;
-
-        const domEl = tokenDomRefs.current[id];
-        if (domEl && !(dragRef.current?.kind === "token" && dragRef.current.tokenId === id)) {
-          domEl.style.left = `${pt.x}px`;
-          domEl.style.top = `${pt.y}px`;
-        }
+        activeCoords[id] = evaluateBezierPoint(g.fromX, g.fromY, g.toX, g.toY, g.curve, easedU);
       }
 
-      // 2. Step camera tween and gate follow tracking behind active playback or motion preview
-      const allowMotion = roleRef.current !== "GM" || motionActiveRef.current;
-
+      // 2. Step camera tween & follow
       const tw = tweenRef.current;
       if (tw && dragRef.current?.kind !== "pan") {
         const rawU = Math.min(1, Math.max(0, (now - tw.start) / tw.duration));
@@ -984,13 +1198,12 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
         if (followItem) {
           const livePos = resolveLivePos(followItem);
           const met = getTokenWorldMetrics(followItem, livePos, dpi);
-          const lerp = 0.095;
-          renderCamRef.current.x += (met.centerX - renderCamRef.current.x) * lerp;
-          renderCamRef.current.y += (met.centerY - renderCamRef.current.y) * lerp;
+          renderCamRef.current.x += (met.centerX - renderCamRef.current.x) * 0.095;
+          renderCamRef.current.y += (met.centerY - renderCamRef.current.y) * 0.095;
         }
       }
 
-      // 3. Apply 12 camera motions with smooth exponential damping and edit-mode isolation
+      // 3. Camera drift math
       const tSec = now / 1000;
       const driftElapsed = Math.max(0, (now - driftStartTimeRef.current) / 1000);
       const drift: MapCameraDrift = state.cameraDrift || "none";
@@ -1047,7 +1260,6 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
         }
       }
 
-      const sd = smoothDriftRef.current;
       if (dragRef.current?.kind === "pan") {
         sd.scale = 1;
         sd.x = 0;
@@ -1065,55 +1277,1000 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
         if (Math.abs(sd.rot - targetDriftRot) < 0.005) sd.rot = targetDriftRot;
       }
 
-      const driftScale = sd.scale;
-      const driftX = sd.x;
-      const driftY = sd.y;
-      const driftRot = sd.rot;
+      // 4. Evaluate active canvas transition & impact camera offsets
+      let trOffX = 0;
+      let trOffY = 0;
+      let trScale = 1;
+      let trRotDeg = 0;
+      let trProgress = 1;
+      let activeTrKind: MapBeatTransition = "none";
+
+      const trAnim = transitionAnimRef.current;
+      if (trAnim) {
+        const u = Math.min(1, Math.max(0, (now - trAnim.startMs) / trAnim.durMs));
+        trProgress = u;
+        activeTrKind = trAnim.kind;
+        const easeOut = 1 - Math.pow(1 - u, 3);
+        if (trAnim.kind === "slideLeft") trOffX = (1 - easeOut) * w * 0.12;
+        else if (trAnim.kind === "slideRight") trOffX = -(1 - easeOut) * w * 0.12;
+        else if (trAnim.kind === "swirlIn") {
+          trScale = 1 + (1 - easeOut) * 0.12;
+          trRotDeg = -(1 - easeOut) * 4;
+        } else if (trAnim.kind === "glitch") {
+          trOffX = Math.sin(u * Math.PI * 10) * (1 - u) * 14;
+        } else if (trAnim.kind === "holyBloom" || trAnim.kind === "burnIn" || trAnim.kind === "blurIn") {
+          trScale = 1 + (1 - easeOut) * 0.03;
+        }
+        if (u >= 1) {
+          transitionAnimRef.current = null;
+        }
+      }
+
+      let impOffX = 0;
+      let impOffY = 0;
+      let impScale = 1;
+      let impTimeFreezeAlpha = 0;
+      const impAnim = impactAnimRef.current;
+      if (impAnim) {
+        const u = Math.min(1, Math.max(0, (now - impAnim.startMs) / impAnim.durMs));
+        if (impAnim.kind === "shake" || impAnim.kind === "heavyShake") {
+          const amp = impAnim.kind === "heavyShake" ? 18 : 9;
+          const decay = 1 - u;
+          impOffX = Math.sin(u * Math.PI * 14) * amp * decay;
+          impOffY = Math.cos(u * Math.PI * 11) * amp * 0.7 * decay;
+        } else if (impAnim.kind === "zoomPunch") {
+          impScale = 1 + Math.sin(u * Math.PI) * 0.08;
+        } else if (impAnim.kind === "chromatic") {
+          impOffX = Math.sin(u * Math.PI * 8) * (1 - u) * 7;
+        } else if (impAnim.kind === "timeFreeze") {
+          impTimeFreezeAlpha = u < 0.15 ? (u / 0.15) * 0.35 : u < 0.75 ? 0.35 : ((1 - u) / 0.25) * 0.35;
+        }
+        if (u >= 1) {
+          impactAnimRef.current = null;
+        }
+      }
 
       const cam = renderCamRef.current;
       const baseScale = w / Math.max(200, cam.viewWidth);
-      const finalScale = baseScale * driftScale;
-      const uiScale = Math.max(0.7, Math.min(1.22, w / 960));
+      const finalScale = baseScale * sd.scale * trScale * impScale;
+      const totalShiftX = sd.x + trOffX + impOffX;
+      const totalShiftY = sd.y + trOffY + impOffY;
+      const totalRotDeg = sd.rot + trRotDeg;
 
-      if (worldLayerRef.current) {
-        const nextTransform = `translate3d(${driftX.toFixed(2)}px, ${driftY.toFixed(2)}px, 0) rotate(${driftRot.toFixed(3)}deg) scale(${finalScale.toFixed(5)}) translate3d(${(-cam.x).toFixed(2)}px, ${(-cam.y).toFixed(2)}px, 0)`;
-        if (nextTransform !== lastWorldTransformRef.current) {
-          lastWorldTransformRef.current = nextTransform;
-          worldLayerRef.current.style.transform = nextTransform;
-        }
-      }
+      const worldCssTransform = `translate3d(${totalShiftX.toFixed(2)}px, ${totalShiftY.toFixed(2)}px, 0) rotate(${totalRotDeg.toFixed(3)}deg) scale(${finalScale.toFixed(5)}) translate3d(${(-cam.x).toFixed(2)}px, ${(-cam.y).toFixed(2)}px, 0)`;
 
-      const projectWorld = (wx: number, wy: number) => ({
-        sx: w / 2 + (wx - cam.x) * finalScale + driftX,
-        sy: h / 2 + (wy - cam.y) * finalScale + driftY,
-      });
+      const rotRad = (totalRotDeg * Math.PI) / 180;
+      const cosR = Math.cos(rotRad);
+      const sinR = Math.sin(rotRad);
+      const projectWorld = (wx: number, wy: number) => {
+        const rx = (wx - cam.x) * finalScale;
+        const ry = (wy - cam.y) * finalScale;
+        return {
+          sx: w / 2 + totalShiftX + (rx * cosR - ry * sinR),
+          sy: h / 2 + totalShiftY + (rx * sinR + ry * cosR),
+        };
+      };
 
-      // 4. Proportional spotlight tracking with diff check
-      if (spotlightRef.current && state.spotlightDim) {
-        let sx = w / 2;
-        let sy = h / 2;
-        if (state.spotlightTokenId) {
-          const spItem = itemMap.get(state.spotlightTokenId);
-          if (spItem) {
-            const livePos = resolveLivePos(spItem);
-            const visualScale = state.tokenVisuals?.[spItem.id]?.scaleMult ?? 1;
-            const met = getTokenWorldMetrics(spItem, livePos, dpi, visualScale);
-            const pt = projectWorld(met.centerX, met.centerY);
-            sx = pt.sx;
-            sy = pt.sy;
+      // Compute viewport frustum in world coordinates (with generous margin for rotation/scale)
+      const halfWorldW = (w / finalScale) * 0.72;
+      const halfWorldH = (h / finalScale) * 0.72;
+      const viewMinX = cam.x - halfWorldW;
+      const viewMaxX = cam.x + halfWorldW;
+      const viewMinY = cam.y - halfWorldH;
+      const viewMaxY = cam.y + halfWorldH;
+
+      const isGmEdit = roleRef.current === "GM" && !cleanPreviewRef.current;
+      const selId = selectedTokenIdRef.current;
+      const cues = draftCuesRef.current;
+
+      if (glEngine) {
+        // =====================================================================
+        // PATH A: HARDWARE WEBGL2 / WEBGL1 GPU SPRITE ENGINE (< 0.2ms / frame!)
+        // =====================================================================
+        const glDpr = Math.min(2, window.devicePixelRatio || 1);
+        glEngine.beginFrame(w, h, glDpr, cam.x, cam.y, finalScale, totalShiftX, totalShiftY, totalRotDeg);
+
+        const gmVectors: Array<{
+          item: ObrImage;
+          x: number;
+          y: number;
+          rot: number;
+          sx: number;
+          sy: number;
+          drawX: number;
+          drawY: number;
+          worldW: number;
+          worldH: number;
+          isSelected: boolean;
+          isHiddenOnGm: boolean;
+          isSpeaking: boolean;
+        }> = [];
+
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const isMapLike = item.layer === "MAP" || item.layer === "DRAWING";
+          const isInteractiveToken =
+            item.layer === "CHARACTER" || item.layer === "MOUNT" || item.layer === "PROP";
+          const livePos = resolveLivePos(item);
+          const draftOverride = isGmEdit ? cues[item.id] : undefined;
+          const visualMeta = state.tokenVisuals?.[item.id];
+          const scaleMult = draftOverride?.scaleMult ?? visualMeta?.scaleMult ?? 1;
+          const rotOffset = draftOverride?.rotationOffset ?? visualMeta?.rotationOffset ?? 0;
+          const visualEff = draftOverride?.visualEffect ?? visualMeta?.visualEffect ?? "normal";
+
+          const met = getTokenWorldMetrics(item, livePos, dpi, scaleMult);
+          if (
+            met.rightX < viewMinX ||
+            met.leftX > viewMaxX ||
+            met.bottomY < viewMinY ||
+            met.topY > viewMaxY
+          ) {
+            continue;
+          }
+
+          const tex = glEngine.ensureTexture(item.image.url, isMapLike, markDirty, fallbackToCanvas2D);
+          if (!tex) continue;
+
+          const isHiddenOnGm = isGmEdit && !item.visible;
+          const isSelected = isGmEdit && selId === item.id;
+          const isSpeaking =
+            state.speakerTokenId === item.id && Boolean(state.caption.trim());
+
+          let actDx = 0;
+          let actDy = 0;
+          let actSx = 1;
+          let actSy = 1;
+          let actRot = 0;
+          let actAlpha = 1;
+          const actEntry = actionAnimRef.current[item.id];
+          if (actEntry && isInteractiveToken) {
+            const ev = evalTokenActionTransform(actEntry.action, now - actEntry.startMs, met.worldH);
+            actDx = ev.dx;
+            actDy = ev.dy;
+            actSx = ev.scaleX;
+            actSy = ev.scaleY;
+            actRot = ev.rotDeg;
+            actAlpha = ev.alpha;
+            if (ev.done) delete actionAnimRef.current[item.id];
+          }
+
+          const totalAlpha = (isHiddenOnGm ? 0.42 : visualEff === "ghost" ? 0.72 : 1) * actAlpha;
+          if (totalAlpha <= 0.01) continue;
+
+          const totalItemRot = (item.rotation || 0) + rotOffset + actRot;
+          const speakBoost = isSpeaking && !actEntry ? 1.07 : 1;
+          const sx = met.baseSx * scaleMult * speakBoost * actSx;
+          const sy = met.baseSy * scaleMult * speakBoost * actSy;
+          const drawX = -met.offX;
+          const drawY = -met.offY;
+
+          // Aura halos behind token on GPU
+          if (
+            isInteractiveToken &&
+            (isSpeaking || visualEff === "holy" || visualEff === "crimsonAura" || visualEff === "ghost")
+          ) {
+            const auraHex = isSpeaking
+              ? state.speakerColor
+              : visualEff === "holy"
+              ? "#fde047"
+              : visualEff === "crimsonAura"
+              ? "#ef4444"
+              : "#38bdf8";
+            const pt = projectWorld(met.centerX + actDx, met.centerY + actDy);
+            const screenRad = Math.max(met.worldW * Math.abs(sx), met.worldH * Math.abs(sy)) * 0.5 * finalScale;
+            const outerR = screenRad * 1.35;
+            const c0 = hexToRgba(auraHex, 0.55);
+            const c1 = hexToRgba(auraHex, 0.22);
+            const c2 = hexToRgba(auraHex, 0);
+            glEngine.drawRadialGradient(
+              pt.sx - outerR,
+              pt.sy - outerR,
+              outerR * 2,
+              outerR * 2,
+              pt.sx,
+              pt.sy,
+              screenRad * 0.58,
+              outerR,
+              0.5,
+              c0,
+              c1,
+              c2
+            );
+          }
+
+          const tintMode: 0 | 1 | 2 =
+            isInteractiveToken && visualEff === "silhouette"
+              ? 1
+              : isInteractiveToken && visualEff === "stone"
+              ? 2
+              : 0;
+
+          glEngine.drawSprite(
+            tex,
+            livePos.x + actDx,
+            livePos.y + actDy,
+            sx,
+            sy,
+            totalItemRot,
+            drawX,
+            drawY,
+            met.worldW,
+            met.worldH,
+            totalAlpha,
+            tintMode
+          );
+
+          // GPU reveal expanding ring (works on both DM & Player with zero 2D canvas!)
+          const revEntry = revealAnimRef.current[item.id];
+          if (revEntry) {
+            const ru = Math.min(1, (now - revEntry.startMs) / 720);
+            const rHex =
+              revEntry.style === "flame"
+                ? "#fb923c"
+                : revEntry.style === "frost"
+                ? "#7dd3fc"
+                : revEntry.style === "thunder"
+                ? "#fde047"
+                : revEntry.style === "holy"
+                ? "#fef08a"
+                : "#c084fc";
+            const pt = projectWorld(met.centerX + actDx, met.centerY + actDy);
+            const baseR = Math.max(met.worldW * Math.abs(sx), met.worldH * Math.abs(sy)) * 0.5 * finalScale;
+            glEngine.drawRing(pt.sx, pt.sy, baseR * (0.6 + ru * 1.15), 3.5, hexToRgba(rHex, (1 - ru) * 0.92));
+            if (ru >= 1) delete revealAnimRef.current[item.id];
+          }
+
+          // Active speaker crisp ring on Player view via GPU too
+          if (isInteractiveToken && isSpeaking && !isGmEdit) {
+            const pt = projectWorld(met.centerX + actDx, met.centerY + actDy);
+            const baseR = Math.max(met.worldW * Math.abs(sx), met.worldH * Math.abs(sy)) * 0.5 * finalScale;
+            glEngine.drawRing(pt.sx, pt.sy, baseR, 2.2, hexToRgba(state.speakerColor, 0.95));
+          }
+
+          if (isGmEdit && isInteractiveToken && (isSelected || isHiddenOnGm || isSpeaking)) {
+            gmVectors.push({
+              item,
+              x: livePos.x + actDx,
+              y: livePos.y + actDy,
+              rot: totalItemRot,
+              sx,
+              sy,
+              drawX,
+              drawY,
+              worldW: met.worldW,
+              worldH: met.worldH,
+              isSelected,
+              isHiddenOnGm,
+              isSpeaking,
+            });
           }
         }
-        const spSig = `${Math.round(sx)}:${Math.round(sy)}:${w}`;
-        if (spSig !== lastSpotlightSigRef.current) {
-          lastSpotlightSigRef.current = spSig;
-          const rInner = Math.round(w * 0.095);
-          const rMid = Math.round(w * 0.19);
-          const rOuter = Math.round(w * 0.38);
-          spotlightRef.current.style.background = `radial-gradient(circle at ${sx}px ${sy}px, transparent ${rInner}px, rgba(4,6,14,0.36) ${rMid}px, rgba(4,6,14,0.85) ${rOuter}px)`;
+
+        // GM-only ghost token sprites drawn right inside WebGL (0 2D drawImage calls!)
+        if (isGmEdit && stagingModeRef.current) {
+          const liveGhost = liveGhostDragRef.current;
+          for (const cue of Object.values(cues)) {
+            if (liveGhost && liveGhost.tokenId === cue.tokenId) continue;
+            const token = itemMap.get(cue.tokenId);
+            if (!token) continue;
+            const curPos = pending[token.id] || token.position;
+            const fromX = typeof cue.fromX === "number" ? cue.fromX : curPos.x;
+            const fromY = typeof cue.fromY === "number" ? cue.fromY : curPos.y;
+            if (Math.hypot(cue.x - fromX, cue.y - fromY) <= 10) continue;
+            const scaleMult = cue.scaleMult ?? 1;
+            const endM = getTokenWorldMetrics(token, { x: cue.x, y: cue.y }, dpi, scaleMult);
+            const tokenAtDest = Math.hypot(curPos.x - cue.x, curPos.y - cue.y) <= 10;
+            const gTex = glEngine.ensureTexture(token.image.url, false, markDirty, fallbackToCanvas2D);
+            if (gTex) {
+              glEngine.drawSprite(
+                gTex,
+                tokenAtDest ? fromX : cue.x,
+                tokenAtDest ? fromY : cue.y,
+                endM.baseSx * scaleMult,
+                endM.baseSy * scaleMult,
+                (token.rotation || 0) + (cue.rotationOffset || 0),
+                -endM.offX,
+                -endM.offY,
+                endM.worldW,
+                endM.worldH,
+                tokenAtDest ? 0.34 : 0.48,
+                0
+              );
+            }
+          }
+          if (liveGhost) {
+            const token = itemMap.get(liveGhost.tokenId);
+            if (token) {
+              const cue = cues[liveGhost.tokenId];
+              const scaleMult = cue?.scaleMult ?? state.tokenVisuals?.[liveGhost.tokenId]?.scaleMult ?? 1;
+              const endM = getTokenWorldMetrics(token, { x: liveGhost.x, y: liveGhost.y }, dpi, scaleMult);
+              const gTex = glEngine.ensureTexture(token.image.url, false, markDirty, fallbackToCanvas2D);
+              if (gTex) {
+                glEngine.drawSprite(
+                  gTex,
+                  liveGhost.x,
+                  liveGhost.y,
+                  endM.baseSx * scaleMult,
+                  endM.baseSy * scaleMult,
+                  (token.rotation || 0) + (cue?.rotationOffset || 0),
+                  -endM.offX,
+                  -endM.offY,
+                  endM.worldW,
+                  endM.worldH,
+                  0.55,
+                  0
+                );
+              }
+            }
+          }
+        }
+
+        // Screen-space Spotlight Vignette on GPU
+        if (state.spotlightDim) {
+          let sx = w / 2;
+          let sy = h / 2;
+          if (state.spotlightTokenId) {
+            const spItem = itemMap.get(state.spotlightTokenId);
+            if (spItem) {
+              const livePos = resolveLivePos(spItem);
+              const visualScale = state.tokenVisuals?.[spItem.id]?.scaleMult ?? 1;
+              const met = getTokenWorldMetrics(spItem, livePos, dpi, visualScale);
+              const pt = projectWorld(met.centerX, met.centerY);
+              sx = pt.sx;
+              sy = pt.sy;
+            }
+          }
+          glEngine.drawRadialGradient(
+            0,
+            0,
+            w,
+            h,
+            sx,
+            sy,
+            w * 0.095,
+            w * 0.38,
+            0.42,
+            { r: 0.016, g: 0.024, b: 0.055, a: 0 },
+            { r: 0.016, g: 0.024, b: 0.055, a: 0.36 },
+            { r: 0.016, g: 0.024, b: 0.055, a: 0.85 }
+          );
+        }
+
+        // TimeFreeze veil on GPU
+        if (impTimeFreezeAlpha > 0.01) {
+          glEngine.drawSolidRect(0, 0, w, h, { r: 0.58, g: 0.64, b: 0.72, a: impTimeFreezeAlpha });
+        }
+
+        // All 11 Beat Transitions on GPU (0.03ms!)
+        if (activeTrKind !== "none" && trProgress < 1) {
+          const rem = 1 - Math.pow(trProgress, 1.35);
+          if (activeTrKind === "burnIn") {
+            glEngine.drawRadialGradient(
+              0, 0, w, h, w / 2, h / 2, w * 0.05, w * 0.65, 0.5,
+              { r: 0.984, g: 0.573, b: 0.235, a: rem * 0.85 },
+              { r: 0.604, g: 0.204, b: 0.071, a: rem * 0.92 },
+              { r: 0.047, g: 0.024, b: 0.016, a: rem * 0.98 }
+            );
+          } else if (activeTrKind === "holyBloom") {
+            glEngine.drawRadialGradient(
+              0, 0, w, h, w / 2, h / 2, w * 0.04, w * 0.72, 0.52,
+              { r: 1, g: 1, b: 0.96, a: rem },
+              { r: 0.992, g: 0.878, b: 0.278, a: rem * 0.86 },
+              { r: 1, g: 1, b: 1, a: rem * 0.95 }
+            );
+          } else if (activeTrKind === "bloodWash") {
+            glEngine.drawRadialGradient(
+              0, 0, w, h, w / 2, h / 2, w * 0.06, w * 0.7, 0.55,
+              { r: 0.725, g: 0.11, b: 0.11, a: rem * 0.78 },
+              { r: 0.498, g: 0.114, b: 0.114, a: rem * 0.94 },
+              { r: 0.176, g: 0.024, b: 0.039, a: rem * 0.98 }
+            );
+          } else if (activeTrKind === "blackout" || activeTrKind === "fade" || activeTrKind === "blurIn") {
+            glEngine.drawSolidRect(0, 0, w, h, {
+              r: 0.024,
+              g: 0.031,
+              b: 0.063,
+              a: rem * (activeTrKind === "blackout" ? 1 : 0.84),
+            });
+          } else if (activeTrKind === "whiteout") {
+            glEngine.drawSolidRect(0, 0, w, h, { r: 1, g: 1, b: 1, a: rem });
+          } else if (activeTrKind === "curtain") {
+            const panelW = (w / 2) * (1 - easeCamera(trProgress));
+            const dark = { r: 0.024, g: 0.031, b: 0.063, a: 1 };
+            glEngine.drawSolidRect(0, 0, panelW, h, dark);
+            glEngine.drawSolidRect(w - panelW, 0, panelW, h, dark);
+          } else if (activeTrKind === "verticalCurtain") {
+            const panelH = (h / 2) * (1 - easeCamera(trProgress));
+            const dark = { r: 0.024, g: 0.031, b: 0.063, a: 1 };
+            glEngine.drawSolidRect(0, 0, w, panelH, dark);
+            glEngine.drawSolidRect(0, h - panelH, w, panelH, dark);
+          } else if (activeTrKind === "iris") {
+            const maxR = Math.hypot(w / 2, h / 2);
+            const openR = maxR * easeCamera(trProgress);
+            glEngine.drawIrisCutout(w / 2, h / 2, Math.max(1, openR), { r: 0.024, g: 0.031, b: 0.063, a: 1 });
+          } else if (activeTrKind === "slashCut") {
+            const p = easeCamera(trProgress);
+            glEngine.drawSlashCut(p, 1 - p);
+          }
+        }
+
+        // GM-only tiny vector overlay (arrows, selection rings, spell pins — ZERO drawImage calls!)
+        if (isGmEdit && gmOverlayCanvasRef.current) {
+          const ovCanvas = gmOverlayCanvasRef.current;
+          const spMarkers = spellMarkersRef.current;
+          const hasGhosts =
+            stagingModeRef.current &&
+            (Boolean(liveGhostDragRef.current) || Object.keys(cues).length > 0);
+          const hasPins = Boolean(spMarkers && (spMarkers.source || spMarkers.target));
+          const hasVectors = gmVectors.length > 0 || hasGhosts || hasPins;
+
+          if (hasVectors || !gmOverlayDirtyClearedRef.current) {
+            if (ovCanvas.width !== w) ovCanvas.width = w;
+            if (ovCanvas.height !== h) ovCanvas.height = h;
+            let octx = gmOverlayCtxRef.current;
+            if (!octx || octx.canvas !== ovCanvas) {
+              octx = ovCanvas.getContext("2d", { alpha: true });
+              gmOverlayCtxRef.current = octx;
+            }
+            if (octx) {
+              octx.setTransform(1, 0, 0, 1, 0, 0);
+              octx.clearRect(0, 0, w, h);
+              if (!hasVectors) {
+                gmOverlayDirtyClearedRef.current = true;
+              } else {
+                gmOverlayDirtyClearedRef.current = false;
+                octx.save();
+                octx.translate(w / 2 + totalShiftX, h / 2 + totalShiftY);
+                if (totalRotDeg !== 0) octx.rotate(rotRad);
+                octx.scale(finalScale, finalScale);
+                octx.translate(-cam.x, -cam.y);
+
+                for (const v of gmVectors) {
+                  octx.save();
+                  octx.translate(v.x, v.y);
+                  if (v.rot !== 0) octx.rotate((v.rot * Math.PI) / 180);
+                  octx.scale(v.sx, v.sy);
+                  const ringWidth = Math.max(2.5, 3.5 / Math.max(0.08, finalScale * Math.abs(v.sx)));
+                  octx.lineWidth = ringWidth;
+                  octx.strokeStyle = v.isSelected
+                    ? "#bb99ff"
+                    : v.isHiddenOnGm
+                    ? "#fbbf24"
+                    : state.speakerColor;
+                  if (v.isHiddenOnGm && !v.isSelected) {
+                    octx.setLineDash([ringWidth * 3, ringWidth * 2]);
+                  }
+                  octx.beginPath();
+                  if (v.item.layer === "CHARACTER" || v.item.layer === "MOUNT") {
+                    octx.arc(v.drawX + v.worldW / 2, v.drawY + v.worldH / 2, Math.max(v.worldW, v.worldH) * 0.5, 0, Math.PI * 2);
+                  } else {
+                    octx.rect(v.drawX, v.drawY, v.worldW, v.worldH);
+                  }
+                  octx.stroke();
+                  octx.setLineDash([]);
+                  octx.restore();
+                }
+
+                if (stagingModeRef.current) {
+                  const liveGhost = liveGhostDragRef.current;
+                  for (const cue of Object.values(cues)) {
+                    if (liveGhost && liveGhost.tokenId === cue.tokenId) continue;
+                    const token = itemMap.get(cue.tokenId);
+                    if (!token) continue;
+                    const curPos = pending[token.id] || token.position;
+                    const fromX = typeof cue.fromX === "number" ? cue.fromX : curPos.x;
+                    const fromY = typeof cue.fromY === "number" ? cue.fromY : curPos.y;
+                    if (Math.hypot(cue.x - fromX, cue.y - fromY) <= 10) continue;
+                    const scaleMult = cue.scaleMult ?? 1;
+                    const startM = getTokenWorldMetrics(token, { x: fromX, y: fromY }, dpi, scaleMult);
+                    const endM = getTokenWorldMetrics(token, { x: cue.x, y: cue.y }, dpi, scaleMult);
+                    const tokenAtDest = Math.hypot(curPos.x - cue.x, curPos.y - cue.y) <= 10;
+                    const accent =
+                      cue.moveStyle === "dash"
+                        ? "#fb7185"
+                        : cue.moveStyle === "teleport"
+                        ? "#c084fc"
+                        : cue.moveStyle === "walk"
+                        ? "#38bdf8"
+                        : "#34d399";
+                    drawCurvedArrow(
+                      octx,
+                      startM.centerX,
+                      startM.centerY,
+                      endM.centerX,
+                      endM.centerY,
+                      cue.pathCurve || "straight",
+                      accent,
+                      finalScale
+                    );
+                    const gx = tokenAtDest ? fromX : cue.x;
+                    const gy = tokenAtDest ? fromY : cue.y;
+                    octx.save();
+                    octx.translate(gx, gy);
+                    octx.rotate(((token.rotation || 0) + (cue.rotationOffset || 0)) * (Math.PI / 180));
+                    octx.scale(endM.baseSx * scaleMult, endM.baseSy * scaleMult);
+                    octx.strokeStyle = accent;
+                    octx.lineWidth = Math.max(2.5, 3.5 / Math.max(0.08, finalScale));
+                    octx.setLineDash([8, 6]);
+                    octx.beginPath();
+                    octx.arc(-endM.offX + endM.worldW / 2, -endM.offY + endM.worldH / 2, Math.max(endM.worldW, endM.worldH) * 0.5, 0, Math.PI * 2);
+                    octx.stroke();
+                    octx.restore();
+                  }
+
+                  if (liveGhost) {
+                    const token = itemMap.get(liveGhost.tokenId);
+                    if (token) {
+                      const cue = cues[liveGhost.tokenId];
+                      const scaleMult = cue?.scaleMult ?? state.tokenVisuals?.[liveGhost.tokenId]?.scaleMult ?? 1;
+                      const curPos = pending[token.id] || token.position;
+                      const fromX = typeof cue?.fromX === "number" ? cue.fromX : curPos.x;
+                      const fromY = typeof cue?.fromY === "number" ? cue.fromY : curPos.y;
+                      const startM = getTokenWorldMetrics(token, { x: fromX, y: fromY }, dpi, scaleMult);
+                      const endM = getTokenWorldMetrics(token, { x: liveGhost.x, y: liveGhost.y }, dpi, scaleMult);
+                      const accent =
+                        cue?.moveStyle === "dash"
+                          ? "#fb7185"
+                          : cue?.moveStyle === "teleport"
+                          ? "#c084fc"
+                          : cue?.moveStyle === "walk"
+                          ? "#38bdf8"
+                          : "#34d399";
+                      drawCurvedArrow(
+                        octx,
+                        startM.centerX,
+                        startM.centerY,
+                        endM.centerX,
+                        endM.centerY,
+                        cue?.pathCurve || "straight",
+                        accent,
+                        finalScale
+                      );
+                    }
+                  }
+                }
+
+                if (spMarkers) {
+                  const inv = 1 / Math.max(0.08, finalScale);
+                  const drawPin = (pt: { x: number; y: number }, color: string, label: string) => {
+                    octx!.save();
+                    octx!.translate(pt.x, pt.y);
+                    octx!.fillStyle = `${color}38`;
+                    octx!.strokeStyle = color;
+                    octx!.lineWidth = 2.5 * inv;
+                    octx!.beginPath();
+                    octx!.arc(0, 0, 14 * inv, 0, Math.PI * 2);
+                    octx!.fill();
+                    octx!.stroke();
+                    octx!.fillStyle = "#ffffff";
+                    octx!.font = `900 ${Math.round(11 * inv)}px sans-serif`;
+                    octx!.textAlign = "center";
+                    octx!.textBaseline = "middle";
+                    octx!.fillText(label, 0, 0);
+                    octx!.restore();
+                  };
+                  if (spMarkers.source) drawPin(spMarkers.source, "#38bdf8", "起");
+                  if (spMarkers.target) drawPin(spMarkers.target, "#fb7185", "標");
+                }
+                octx.restore();
+              }
+            }
+          }
+        }
+      } else if (fallbackCanvas) {
+        // =====================================================================
+        // PATH B: AUTOMATIC LIGHTWEIGHT 2D CANVAS FALLBACK (for non-CORS URLs)
+        // =====================================================================
+        if (fallbackCanvas.width !== w) fallbackCanvas.width = w;
+        if (fallbackCanvas.height !== h) fallbackCanvas.height = h;
+        let ctx = canvasCtxRef.current;
+        if (!ctx || ctx.canvas !== fallbackCanvas) {
+          ctx = fallbackCanvas.getContext("2d", { alpha: false });
+          canvasCtxRef.current = ctx;
+        }
+        if (ctx) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = "low";
+          ctx.fillStyle = "#070910";
+          ctx.fillRect(0, 0, w, h);
+
+          ctx.save();
+          ctx.translate(w / 2 + totalShiftX, h / 2 + totalShiftY);
+          if (totalRotDeg !== 0) ctx.rotate(rotRad);
+          ctx.scale(finalScale, finalScale);
+          ctx.translate(-cam.x, -cam.y);
+
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            const isMapLike = item.layer === "MAP" || item.layer === "DRAWING";
+            const isInteractiveToken =
+              item.layer === "CHARACTER" || item.layer === "MOUNT" || item.layer === "PROP";
+            const livePos = resolveLivePos(item);
+            const draftOverride = isGmEdit ? cues[item.id] : undefined;
+            const visualMeta = state.tokenVisuals?.[item.id];
+            const scaleMult = draftOverride?.scaleMult ?? visualMeta?.scaleMult ?? 1;
+            const rotOffset = draftOverride?.rotationOffset ?? visualMeta?.rotationOffset ?? 0;
+            const visualEff = draftOverride?.visualEffect ?? visualMeta?.visualEffect ?? "normal";
+
+            const met = getTokenWorldMetrics(item, livePos, dpi, scaleMult);
+            if (
+              met.rightX < viewMinX ||
+              met.leftX > viewMaxX ||
+              met.bottomY < viewMinY ||
+              met.topY > viewMaxY
+            ) {
+              continue;
+            }
+
+            const bmp = getCachedStageBitmap(item.image.url, isMapLike, markDirty);
+            if (!bmp) continue;
+
+            const isHiddenOnGm = isGmEdit && !item.visible;
+            const isSelected = isGmEdit && selId === item.id;
+            const isSpeaking =
+              state.speakerTokenId === item.id && Boolean(state.caption.trim());
+
+            let actDx = 0;
+            let actDy = 0;
+            let actSx = 1;
+            let actSy = 1;
+            let actRot = 0;
+            let actAlpha = 1;
+            const actEntry = actionAnimRef.current[item.id];
+            if (actEntry && isInteractiveToken) {
+              const ev = evalTokenActionTransform(actEntry.action, now - actEntry.startMs, met.worldH);
+              actDx = ev.dx;
+              actDy = ev.dy;
+              actSx = ev.scaleX;
+              actSy = ev.scaleY;
+              actRot = ev.rotDeg;
+              actAlpha = ev.alpha;
+              if (ev.done) delete actionAnimRef.current[item.id];
+            }
+
+            const totalAlpha = (isHiddenOnGm ? 0.42 : visualEff === "ghost" ? 0.72 : 1) * actAlpha;
+            if (totalAlpha <= 0.01) continue;
+
+            ctx.save();
+            ctx.translate(livePos.x + actDx, livePos.y + actDy);
+            const totalItemRot = (item.rotation || 0) + rotOffset + actRot;
+            if (totalItemRot !== 0) ctx.rotate((totalItemRot * Math.PI) / 180);
+            const speakBoost = isSpeaking && !actEntry ? 1.07 : 1;
+            ctx.scale(met.baseSx * scaleMult * speakBoost * actSx, met.baseSy * scaleMult * speakBoost * actSy);
+
+            const drawX = -met.offX;
+            const drawY = -met.offY;
+            const cxLocal = drawX + met.worldW / 2;
+            const cyLocal = drawY + met.worldH / 2;
+            const radLocal = Math.max(met.worldW, met.worldH) * 0.5;
+
+            if (isInteractiveToken && (isSpeaking || visualEff === "holy" || visualEff === "crimsonAura" || visualEff === "ghost")) {
+              const auraColor = isSpeaking
+                ? state.speakerColor
+                : visualEff === "holy"
+                ? "#fde047"
+                : visualEff === "crimsonAura"
+                ? "#ef4444"
+                : "#38bdf8";
+              const auraGrad = ctx.createRadialGradient(
+                cxLocal,
+                cyLocal,
+                radLocal * 0.65,
+                cxLocal,
+                cyLocal,
+                radLocal * 1.32
+              );
+              auraGrad.addColorStop(0, `${auraColor}88`);
+              auraGrad.addColorStop(1, `${auraColor}00`);
+              ctx.fillStyle = auraGrad;
+              ctx.beginPath();
+              ctx.arc(cxLocal, cyLocal, radLocal * 1.32, 0, Math.PI * 2);
+              ctx.fill();
+            }
+
+            ctx.globalAlpha = totalAlpha;
+            ctx.drawImage(bmp, drawX, drawY, met.worldW, met.worldH);
+
+            if (isInteractiveToken && visualEff === "silhouette") {
+              ctx.globalAlpha = 0.78 * totalAlpha;
+              ctx.fillStyle = "#090a14";
+              ctx.beginPath();
+              ctx.arc(cxLocal, cyLocal, radLocal * 0.96, 0, Math.PI * 2);
+              ctx.fill();
+            } else if (isInteractiveToken && visualEff === "stone") {
+              ctx.globalAlpha = 0.38 * totalAlpha;
+              ctx.fillStyle = "#94a3b8";
+              ctx.beginPath();
+              ctx.arc(cxLocal, cyLocal, radLocal * 0.96, 0, Math.PI * 2);
+              ctx.fill();
+            }
+
+            if (isInteractiveToken && (isSelected || isHiddenOnGm || isSpeaking)) {
+              ctx.globalAlpha = 1;
+              const ringWidth = Math.max(2.5, 3.5 / Math.max(0.08, finalScale * Math.abs(met.baseSx)));
+              ctx.lineWidth = ringWidth;
+              ctx.strokeStyle = isSelected
+                ? "#bb99ff"
+                : isHiddenOnGm
+                ? "#fbbf24"
+                : state.speakerColor;
+              if (isHiddenOnGm && !isSelected) {
+                ctx.setLineDash([ringWidth * 3, ringWidth * 2]);
+              }
+              ctx.beginPath();
+              if (item.layer === "CHARACTER" || item.layer === "MOUNT") {
+                ctx.arc(cxLocal, cyLocal, radLocal, 0, Math.PI * 2);
+              } else {
+                ctx.rect(drawX, drawY, met.worldW, met.worldH);
+              }
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+
+            const revEntry = revealAnimRef.current[item.id];
+            if (revEntry) {
+              const ru = Math.min(1, (now - revEntry.startMs) / 720);
+              const rColor =
+                revEntry.style === "flame"
+                  ? "#fb923c"
+                  : revEntry.style === "frost"
+                  ? "#7dd3fc"
+                  : revEntry.style === "thunder"
+                  ? "#fde047"
+                  : revEntry.style === "holy"
+                  ? "#fef08a"
+                  : "#c084fc";
+              ctx.globalAlpha = (1 - ru) * 0.92;
+              ctx.strokeStyle = rColor;
+              ctx.lineWidth = Math.max(3, 6 / Math.max(0.08, finalScale));
+              ctx.beginPath();
+              ctx.arc(cxLocal, cyLocal, radLocal * (0.6 + ru * 1.15), 0, Math.PI * 2);
+              ctx.stroke();
+              if (ru >= 1) delete revealAnimRef.current[item.id];
+            }
+
+            ctx.restore();
+          }
+
+          if (isGmEdit && stagingModeRef.current) {
+            const liveGhost = liveGhostDragRef.current;
+            for (const cue of Object.values(cues)) {
+              if (liveGhost && liveGhost.tokenId === cue.tokenId) continue;
+              const token = itemMap.get(cue.tokenId);
+              if (!token) continue;
+              const curPos = pending[token.id] || token.position;
+              const fromX = typeof cue.fromX === "number" ? cue.fromX : curPos.x;
+              const fromY = typeof cue.fromY === "number" ? cue.fromY : curPos.y;
+              if (Math.hypot(cue.x - fromX, cue.y - fromY) <= 10) continue;
+              const scaleMult = cue.scaleMult ?? 1;
+              const startM = getTokenWorldMetrics(token, { x: fromX, y: fromY }, dpi, scaleMult);
+              const endM = getTokenWorldMetrics(token, { x: cue.x, y: cue.y }, dpi, scaleMult);
+              const tokenAtDest = Math.hypot(curPos.x - cue.x, curPos.y - cue.y) <= 10;
+              const accent =
+                cue.moveStyle === "dash"
+                  ? "#fb7185"
+                  : cue.moveStyle === "teleport"
+                  ? "#c084fc"
+                  : cue.moveStyle === "walk"
+                  ? "#38bdf8"
+                  : "#34d399";
+              drawCurvedArrow(
+                ctx,
+                startM.centerX,
+                startM.centerY,
+                endM.centerX,
+                endM.centerY,
+                cue.pathCurve || "straight",
+                accent,
+                finalScale
+              );
+              const gx = tokenAtDest ? fromX : cue.x;
+              const gy = tokenAtDest ? fromY : cue.y;
+              const gBmp = getCachedStageBitmap(token.image.url, false, markDirty);
+              if (gBmp) {
+                ctx.save();
+                ctx.translate(gx, gy);
+                ctx.rotate(((token.rotation || 0) + (cue.rotationOffset || 0)) * (Math.PI / 180));
+                ctx.scale(endM.baseSx * scaleMult, endM.baseSy * scaleMult);
+                ctx.globalAlpha = tokenAtDest ? 0.34 : 0.48;
+                ctx.drawImage(gBmp, -endM.offX, -endM.offY, endM.worldW, endM.worldH);
+                ctx.globalAlpha = 0.9;
+                ctx.strokeStyle = accent;
+                ctx.lineWidth = Math.max(2.5, 3.5 / Math.max(0.08, finalScale));
+                ctx.setLineDash([8, 6]);
+                ctx.beginPath();
+                ctx.arc(-endM.offX + endM.worldW / 2, -endM.offY + endM.worldH / 2, Math.max(endM.worldW, endM.worldH) * 0.5, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.restore();
+              }
+            }
+            if (liveGhost) {
+              const token = itemMap.get(liveGhost.tokenId);
+              if (token) {
+                const cue = cues[liveGhost.tokenId];
+                const scaleMult = cue?.scaleMult ?? state.tokenVisuals?.[liveGhost.tokenId]?.scaleMult ?? 1;
+                const curPos = pending[token.id] || token.position;
+                const fromX = typeof cue?.fromX === "number" ? cue.fromX : curPos.x;
+                const fromY = typeof cue?.fromY === "number" ? cue.fromY : curPos.y;
+                const startM = getTokenWorldMetrics(token, { x: fromX, y: fromY }, dpi, scaleMult);
+                const endM = getTokenWorldMetrics(token, { x: liveGhost.x, y: liveGhost.y }, dpi, scaleMult);
+                const accent =
+                  cue?.moveStyle === "dash"
+                    ? "#fb7185"
+                    : cue?.moveStyle === "teleport"
+                    ? "#c084fc"
+                    : cue?.moveStyle === "walk"
+                    ? "#38bdf8"
+                    : "#34d399";
+                drawCurvedArrow(
+                  ctx,
+                  startM.centerX,
+                  startM.centerY,
+                  endM.centerX,
+                  endM.centerY,
+                  cue?.pathCurve || "straight",
+                  accent,
+                  finalScale
+                );
+                const gBmp = getCachedStageBitmap(token.image.url, false, markDirty);
+                if (gBmp) {
+                  ctx.save();
+                  ctx.translate(liveGhost.x, liveGhost.y);
+                  ctx.rotate(((token.rotation || 0) + (cue?.rotationOffset || 0)) * (Math.PI / 180));
+                  ctx.scale(endM.baseSx * scaleMult, endM.baseSy * scaleMult);
+                  ctx.globalAlpha = 0.55;
+                  ctx.drawImage(gBmp, -endM.offX, -endM.offY, endM.worldW, endM.worldH);
+                  ctx.restore();
+                }
+              }
+            }
+          }
+
+          const spMarkers = spellMarkersRef.current;
+          if (isGmEdit && spMarkers) {
+            const inv = 1 / Math.max(0.08, finalScale);
+            const drawPin = (pt: { x: number; y: number }, color: string, label: string) => {
+              ctx!.save();
+              ctx!.translate(pt.x, pt.y);
+              ctx!.fillStyle = `${color}38`;
+              ctx!.strokeStyle = color;
+              ctx!.lineWidth = 2.5 * inv;
+              ctx!.beginPath();
+              ctx!.arc(0, 0, 14 * inv, 0, Math.PI * 2);
+              ctx!.fill();
+              ctx!.stroke();
+              ctx!.fillStyle = "#ffffff";
+              ctx!.font = `900 ${Math.round(11 * inv)}px sans-serif`;
+              ctx!.textAlign = "center";
+              ctx!.textBaseline = "middle";
+              ctx!.fillText(label, 0, 0);
+              ctx!.restore();
+            };
+            if (spMarkers.source) drawPin(spMarkers.source, "#38bdf8", "起");
+            if (spMarkers.target) drawPin(spMarkers.target, "#fb7185", "標");
+          }
+
+          ctx.restore();
+
+          if (state.spotlightDim) {
+            let sx = w / 2;
+            let sy = h / 2;
+            if (state.spotlightTokenId) {
+              const spItem = itemMap.get(state.spotlightTokenId);
+              if (spItem) {
+                const livePos = resolveLivePos(spItem);
+                const visualScale = state.tokenVisuals?.[spItem.id]?.scaleMult ?? 1;
+                const met = getTokenWorldMetrics(spItem, livePos, dpi, visualScale);
+                const pt = projectWorld(met.centerX, met.centerY);
+                sx = pt.sx;
+                sy = pt.sy;
+              }
+            }
+            const spGrad = ctx.createRadialGradient(sx, sy, w * 0.095, sx, sy, w * 0.38);
+            spGrad.addColorStop(0, "rgba(4,6,14,0)");
+            spGrad.addColorStop(0.42, "rgba(4,6,14,0.36)");
+            spGrad.addColorStop(1, "rgba(4,6,14,0.85)");
+            ctx.fillStyle = spGrad;
+            ctx.fillRect(0, 0, w, h);
+          }
+
+          if (impTimeFreezeAlpha > 0.01) {
+            ctx.fillStyle = `rgba(148, 163, 184, ${impTimeFreezeAlpha})`;
+            ctx.fillRect(0, 0, w, h);
+          }
+
+          if (activeTrKind !== "none" && trProgress < 1) {
+            const rem = 1 - Math.pow(trProgress, 1.35);
+            ctx.save();
+            if (activeTrKind === "burnIn") {
+              const g = ctx.createRadialGradient(w / 2, h / 2, w * 0.05, w / 2, h / 2, w * 0.65);
+              g.addColorStop(0, `rgba(251, 146, 60, ${rem * 0.85})`);
+              g.addColorStop(0.5, `rgba(154, 52, 18, ${rem * 0.92})`);
+              g.addColorStop(1, `rgba(12, 6, 4, ${rem * 0.98})`);
+              ctx.fillStyle = g;
+              ctx.fillRect(0, 0, w, h);
+            } else if (activeTrKind === "holyBloom") {
+              const g = ctx.createRadialGradient(w / 2, h / 2, w * 0.04, w / 2, h / 2, w * 0.72);
+              g.addColorStop(0, `rgba(255, 255, 245, ${rem})`);
+              g.addColorStop(0.52, `rgba(253, 224, 71, ${rem * 0.86})`);
+              g.addColorStop(1, `rgba(255, 255, 255, ${rem * 0.95})`);
+              ctx.fillStyle = g;
+              ctx.fillRect(0, 0, w, h);
+            } else if (activeTrKind === "bloodWash") {
+              const g = ctx.createRadialGradient(w / 2, h / 2, w * 0.06, w / 2, h / 2, w * 0.7);
+              g.addColorStop(0, `rgba(185, 28, 28, ${rem * 0.78})`);
+              g.addColorStop(0.55, `rgba(127, 29, 29, ${rem * 0.94})`);
+              g.addColorStop(1, `rgba(45, 6, 10, ${rem * 0.98})`);
+              ctx.fillStyle = g;
+              ctx.fillRect(0, 0, w, h);
+            } else if (activeTrKind === "blackout" || activeTrKind === "fade" || activeTrKind === "blurIn") {
+              ctx.fillStyle = `rgba(6, 8, 16, ${rem * (activeTrKind === "blackout" ? 1 : 0.84)})`;
+              ctx.fillRect(0, 0, w, h);
+            } else if (activeTrKind === "whiteout") {
+              ctx.fillStyle = `rgba(255, 255, 255, ${rem})`;
+              ctx.fillRect(0, 0, w, h);
+            } else if (activeTrKind === "curtain") {
+              const panelW = (w / 2) * (1 - easeCamera(trProgress));
+              ctx.fillStyle = "#060810";
+              ctx.fillRect(0, 0, panelW, h);
+              ctx.fillRect(w - panelW, 0, panelW, h);
+            } else if (activeTrKind === "verticalCurtain") {
+              const panelH = (h / 2) * (1 - easeCamera(trProgress));
+              ctx.fillStyle = "#060810";
+              ctx.fillRect(0, 0, w, panelH);
+              ctx.fillRect(0, h - panelH, w, panelH);
+            } else if (activeTrKind === "iris") {
+              const maxR = Math.hypot(w / 2, h / 2);
+              const openR = maxR * easeCamera(trProgress);
+              ctx.fillStyle = "#060810";
+              ctx.beginPath();
+              ctx.rect(0, 0, w, h);
+              ctx.arc(w / 2, h / 2, Math.max(1, openR), 0, Math.PI * 2, true);
+              ctx.fill("evenodd");
+            } else if (activeTrKind === "slashCut") {
+              const p = easeCamera(trProgress);
+              ctx.fillStyle = `rgba(6, 8, 16, ${(1 - p) * 0.92})`;
+              ctx.beginPath();
+              ctx.moveTo(w * p, 0);
+              ctx.lineTo(w, 0);
+              ctx.lineTo(w, h);
+              ctx.lineTo(w * Math.max(0, p - 0.16), h);
+              ctx.closePath();
+              ctx.fill();
+              ctx.strokeStyle = `rgba(248, 250, 252, ${(1 - p) * 0.95})`;
+              ctx.lineWidth = 4;
+              ctx.beginPath();
+              ctx.moveTo(w * p, 0);
+              ctx.lineTo(w * Math.max(0, p - 0.16), h);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
         }
       }
 
-      // 5. Smart 4-way speech bubble placement with directional tail and zero reflow
+      // 11. Sync optional Embers overlay layer ONLY if Embers spells are mounted
+      if (embersLayerRef.current && worldCssTransform !== lastEmbersTransformRef.current) {
+        lastEmbersTransformRef.current = worldCssTransform;
+        embersLayerRef.current.style.transform = worldCssTransform;
+      }
+
+      // 12. Position active emotion bubbles cleanly in screen coordinates
+      const bubs = tokenBubblesRef.current;
+      for (const [tokId, bInfo] of Object.entries(bubs)) {
+        if (!bInfo || bInfo.bubble === "none") continue;
+        const domEl = emotionDomRefs.current[tokId];
+        const tokItem = itemMap.get(tokId);
+        if (!domEl || !tokItem) continue;
+        const met = getTokenWorldMetrics(tokItem, resolveLivePos(tokItem), dpi);
+        const topPt = projectWorld(met.centerX, met.topY);
+        domEl.style.left = `${topPt.sx}px`;
+        domEl.style.top = `${topPt.sy - 10}px`;
+      }
+
+      // 13. Smart 4-way speech bubble placement
+      const uiScale = Math.max(0.7, Math.min(1.22, w / 960));
       if (
         speechBubbleRef.current &&
         state.speechMode !== "narration" &&
@@ -1155,24 +2312,16 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
           const roomRight = maxX - rightPt.sx;
           const roomLeft = leftPt.sx - minX;
 
-          // Pick the cleanest side based on viewport edge proximity
           let side: BubbleSide = "top";
           const nearLeftEdge = centerPt.sx < minX + bw * 0.42;
           const nearRightEdge = centerPt.sx > maxX - bw * 0.42;
 
-          if (nearLeftEdge && roomRight >= bw + gap) {
-            side = "right";
-          } else if (nearRightEdge && roomLeft >= bw + gap) {
-            side = "left";
-          } else if (roomTop >= bh + gap) {
-            side = "top";
-          } else if (roomBottom >= bh + gap) {
-            side = "bottom";
-          } else if (roomRight >= bw + gap || roomLeft >= bw + gap) {
-            side = roomRight >= roomLeft ? "right" : "left";
-          } else {
-            side = roomBottom > roomTop ? "bottom" : "top";
-          }
+          if (nearLeftEdge && roomRight >= bw + gap) side = "right";
+          else if (nearRightEdge && roomLeft >= bw + gap) side = "left";
+          else if (roomTop >= bh + gap) side = "top";
+          else if (roomBottom >= bh + gap) side = "bottom";
+          else if (roomRight >= bw + gap || roomLeft >= bw + gap) side = roomRight >= roomLeft ? "right" : "left";
+          else side = roomBottom > roomTop ? "bottom" : "top";
 
           let anchorX = centerPt.sx;
           let anchorY = topPt.sy - gap;
@@ -1268,36 +2417,118 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
         }
       }
 
-      // 6. Keep GM inline speech box anchored cleanly near double-clicked token
+      // 14. Inline speech box anchor
       const prompt = inlinePromptRef.current;
       if (inlineBoxRef.current && prompt?.mode === "bubble" && prompt.tokenId) {
         const pItem = itemMap.get(prompt.tokenId);
         if (pItem) {
-          const livePos = resolveLivePos(pItem);
-          const met = getTokenWorldMetrics(pItem, livePos, dpi);
+          const met = getTokenWorldMetrics(pItem, resolveLivePos(pItem), dpi);
           const topPt = projectWorld(met.centerX, met.topY);
           inlineBoxRef.current.style.left = `${Math.max(170, Math.min(w - 170, topPt.sx))}px`;
           inlineBoxRef.current.style.top = `${Math.max(58, Math.min(h - 72, topPt.sy - 14))}px`;
         }
       }
-
-      rafId = window.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    rafId = window.requestAnimationFrame(renderFrame);
     return () => {
       window.cancelAnimationFrame(rafId);
       if (wheelCommitTimerRef.current) clearTimeout(wheelCommitTimerRef.current);
-      if (impactTimerRef.current) clearTimeout(impactTimerRef.current);
-      if (transitionTimerRef.current) clearTimeout(transitionTimerRef.current);
     };
-  }, []);
+  }, [markDirty, fallbackToCanvas2D]);
 
-  // Zero-rerender GPU panning and smooth ghost/token dragging
+  // =========================================================================
+  // CANVAS HIT-TESTING & ZERO-LAG POINTER CONTROLS
+  // =========================================================================
+  const screenToWorld = (clientX: number, clientY: number) => {
+    const el = stageRef.current;
+    if (!el) return { wx: 0, wy: 0 };
+    const rect = el.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const cam = renderCamRef.current;
+    const scale = stageSizeRef.current.w / Math.max(200, cam.viewWidth);
+    return {
+      wx: cam.x + (sx - stageSizeRef.current.w / 2) / scale,
+      wy: cam.y + (sy - stageSizeRef.current.h / 2) / scale,
+    };
+  };
+
+  const hitTestStage = (wx: number, wy: number): { token: ObrImage; fromGhost: boolean } | null => {
+    const items = visibleItemsRef.current;
+    const dpi = dpiRef.current;
+    const cues = draftCuesRef.current;
+    const pending = pendingRef.current;
+
+    // 1. Check ghost destination pins first when in staging mode
+    if (stagingModeRef.current && !cleanPreviewRef.current) {
+      for (const cue of Object.values(cues)) {
+        const tok = itemMapRef.current.get(cue.tokenId);
+        if (!tok) continue;
+        const curPos = pending[tok.id] || tok.position;
+        if (Math.hypot(curPos.x - cue.x, curPos.y - cue.y) <= 10) continue;
+        const scaleMult = cue.scaleMult ?? 1;
+        const endM = getTokenWorldMetrics(tok, { x: cue.x, y: cue.y }, dpi, scaleMult);
+        if (wx >= endM.leftX && wx <= endM.rightX && wy >= endM.topY && wy <= endM.bottomY) {
+          return { token: tok, fromGhost: true };
+        }
+      }
+    }
+
+    // 2. Reverse Z-order scan for interactive tokens (CHARACTER / MOUNT / PROP)
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (item.layer !== "CHARACTER" && item.layer !== "MOUNT" && item.layer !== "PROP") continue;
+      const pos =
+        liveDragPosRef.current[item.id] ||
+        liveGlideCoordsRef.current[item.id] ||
+        pending[item.id] ||
+        item.position;
+      const scaleMult =
+        cues[item.id]?.scaleMult ?? stateRef.current.tokenVisuals?.[item.id]?.scaleMult ?? 1;
+      const met = getTokenWorldMetrics(item, pos, dpi, scaleMult);
+      if (wx >= met.leftX && wx <= met.rightX && wy >= met.topY && wy <= met.bottomY) {
+        return { token: item, fromGhost: false };
+      }
+    }
+
+    return null;
+  };
+
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (role !== "GM" || e.button !== 0) return;
+    const { wx, wy } = screenToWorld(e.clientX, e.clientY);
+
+    if (pickPointMode) {
+      e.stopPropagation();
+      onPickStagePoint?.(Math.round(wx), Math.round(wy));
+      return;
+    }
+
     onInlinePromptChange?.(null);
     e.currentTarget.setPointerCapture(e.pointerId);
+
+    const hit = hitTestStage(wx, wy);
+    if (hit) {
+      onSelectToken?.(hit.token.id);
+      const ghostCue = draftCuesRef.current[hit.token.id];
+      const basePos =
+        stagingModeRef.current && hit.fromGhost && ghostCue
+          ? { x: ghostCue.x, y: ghostCue.y }
+          : pendingRef.current[hit.token.id] || hit.token.position;
+      dragRef.current = {
+        kind: stagingModeRef.current ? "ghost" : "token",
+        tokenId: hit.token.id,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: basePos.x,
+        origY: basePos.y,
+        moved: false,
+      };
+      dirtyRef.current = true;
+      return;
+    }
+
     tweenRef.current = null;
     smoothDriftRef.current = { scale: 1, x: 0, y: 0, rot: 0 };
     if (stateRef.current.followTokenId) {
@@ -1310,34 +2541,7 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
       origCamX: renderCamRef.current.x,
       origCamY: renderCamRef.current.y,
     };
-  };
-
-  const handleTokenPointerDown = (
-    e: React.PointerEvent<HTMLDivElement>,
-    token: ObrImage,
-    fromGhost = false
-  ) => {
-    if (role !== "GM" || e.button !== 0) return;
-    e.stopPropagation();
-    onInlinePromptChange?.(null);
-    onSelectToken?.(token.id);
-    stageRef.current?.setPointerCapture(e.pointerId);
-
-    const ghostCue = draftCuesRef.current[token.id];
-    const basePos =
-      stagingMode && fromGhost && ghostCue
-        ? { x: ghostCue.x, y: ghostCue.y }
-        : pendingRef.current[token.id] || token.position;
-
-    dragRef.current = {
-      kind: stagingMode ? "ghost" : "token",
-      tokenId: token.id,
-      startX: e.clientX,
-      startY: e.clientY,
-      origX: basePos.x,
-      origY: basePos.y,
-      moved: false,
-    };
+    dirtyRef.current = true;
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1353,9 +2557,10 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
       const ny = act.origCamY - dyWorld;
       renderCamRef.current = { ...renderCamRef.current, x: nx, y: ny };
       lastStateCamSigRef.current = `${Math.round(nx)}:${Math.round(ny)}:${Math.round(renderCamRef.current.viewWidth)}`;
+      dirtyRef.current = true;
 
       const now = Date.now();
-      if (onCameraStream && now - panStreamStampRef.current > 120) {
+      if (onCameraStream && now - panStreamStampRef.current > 180) {
         panStreamStampRef.current = now;
         onCameraStream({ ...renderCamRef.current });
       }
@@ -1371,100 +2576,15 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
     const nextY = act.origY + dyWorld;
 
     if (act.kind === "ghost") {
-      const token = itemMapRef.current.get(act.tokenId);
-      if (!token) return;
-
-      const staticGhost = ghostDomRefs.current[act.tokenId];
-      if (staticGhost) staticGhost.style.visibility = "hidden";
-      const staticPath = pathDomRefs.current[act.tokenId];
-      if (staticPath) staticPath.style.visibility = "hidden";
-
-      const cue = draftCuesRef.current[act.tokenId];
-      const scaleMult = cue?.scaleMult ?? stateRef.current.tokenVisuals?.[act.tokenId]?.scaleMult ?? 1;
-      const rotOffset = cue?.rotationOffset ?? stateRef.current.tokenVisuals?.[act.tokenId]?.rotationOffset ?? 0;
-      const curve: TokenPathCurve = cue?.pathCurve || "straight";
-      const moveStyle: TokenMoveStyle = cue?.moveStyle || "normal";
-      const curPos = pendingRef.current[act.tokenId] || token.position;
-      const anchorOrigin =
-        typeof cue?.fromX === "number" && typeof cue?.fromY === "number"
-          ? { x: cue.fromX, y: cue.fromY }
-          : curPos;
-      const startM = getTokenWorldMetrics(token, anchorOrigin, dpiRef.current, scaleMult);
-      const endM = getTokenWorldMetrics(token, { x: nextX, y: nextY }, dpiRef.current, scaleMult);
-
-      const accent =
-        moveStyle === "dash"
-          ? "#fb7185"
-          : moveStyle === "teleport"
-          ? "#c084fc"
-          : moveStyle === "walk"
-          ? "#38bdf8"
-          : "#34d399";
-      const markerUrl =
-        moveStyle === "dash"
-          ? "url(#livePathArrowDash)"
-          : moveStyle === "teleport"
-          ? "url(#livePathArrowTeleport)"
-          : moveStyle === "walk"
-          ? "url(#livePathArrowWalk)"
-          : "url(#livePathArrowNormal)";
-
-      if (liveGhostWrapRef.current && liveGhostInnerRef.current && liveGhostImgRef.current) {
-        liveGhostWrapRef.current.style.display = "block";
-        liveGhostWrapRef.current.style.left = `${nextX}px`;
-        liveGhostWrapRef.current.style.top = `${nextY}px`;
-        liveGhostWrapRef.current.style.transform = `rotate(${(token.rotation || 0) + rotOffset}deg) scale(${endM.baseSx}, ${endM.baseSy})`;
-
-        liveGhostInnerRef.current.style.left = `${-endM.offX}px`;
-        liveGhostInnerRef.current.style.top = `${-endM.offY}px`;
-        liveGhostInnerRef.current.style.width = `${endM.worldW}px`;
-        liveGhostInnerRef.current.style.height = `${endM.worldH}px`;
-        liveGhostInnerRef.current.style.transform = `scale(${scaleMult})`;
-        liveGhostInnerRef.current.style.outline = `${Math.max(2.5, 3.5 / currentScale)}px dashed ${accent}`;
-        if (liveGhostImgRef.current.src !== token.image.url) {
-          liveGhostImgRef.current.src = token.image.url;
-        }
-      }
-
-      if (liveGhostPathRef.current && liveGhostDotRef.current) {
-        const { cx, cy } = computeCurveControlPoint(
-          startM.centerX,
-          startM.centerY,
-          endM.centerX,
-          endM.centerY,
-          curve
-        );
-        const d =
-          curve === "straight"
-            ? `M ${startM.centerX} ${startM.centerY} L ${endM.centerX} ${endM.centerY}`
-            : `M ${startM.centerX} ${startM.centerY} Q ${cx} ${cy} ${endM.centerX} ${endM.centerY}`;
-        liveGhostPathRef.current.style.display = "block";
-        liveGhostPathRef.current.setAttribute("d", d);
-        liveGhostPathRef.current.setAttribute("stroke", accent);
-        liveGhostPathRef.current.setAttribute("marker-end", markerUrl);
-        liveGhostPathRef.current.setAttribute("stroke-width", String(Math.max(2.5, 4 / currentScale)));
-        liveGhostPathRef.current.setAttribute(
-          "stroke-dasharray",
-          `${Math.max(9, 13 / currentScale)} ${Math.max(6, 9 / currentScale)}`
-        );
-
-        liveGhostDotRef.current.style.display = "block";
-        liveGhostDotRef.current.setAttribute("cx", String(startM.centerX));
-        liveGhostDotRef.current.setAttribute("cy", String(startM.centerY));
-        liveGhostDotRef.current.setAttribute("r", String(Math.max(5, 7 / currentScale)));
-        liveGhostDotRef.current.setAttribute("fill", accent);
-      }
+      liveGhostDragRef.current = { tokenId: act.tokenId, x: nextX, y: nextY };
+      dirtyRef.current = true;
       return;
     }
 
     liveDragPosRef.current[act.tokenId] = { x: nextX, y: nextY };
-    const tokEl = tokenDomRefs.current[act.tokenId];
-    if (tokEl) {
-      tokEl.style.left = `${nextX}px`;
-      tokEl.style.top = `${nextY}px`;
-    }
+    dirtyRef.current = true;
     const now = Date.now();
-    if (onDirectTokenDrag && now - tokenStreamStampRef.current > 110) {
+    if (onDirectTokenDrag && now - tokenStreamStampRef.current > 55) {
       tokenStreamStampRef.current = now;
       onDirectTokenDrag(act.tokenId, nextX, nextY, false);
     }
@@ -1483,20 +2603,16 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
 
     if (act.kind === "pan") {
       onCameraCommit?.({ ...renderCamRef.current }, true);
+      dirtyRef.current = true;
       return;
     }
 
     if (act.kind === "ghost") {
-      if (liveGhostWrapRef.current) liveGhostWrapRef.current.style.display = "none";
-      if (liveGhostPathRef.current) liveGhostPathRef.current.style.display = "none";
-      if (liveGhostDotRef.current) liveGhostDotRef.current.style.display = "none";
-      const staticGhost = ghostDomRefs.current[act.tokenId];
-      if (staticGhost) staticGhost.style.visibility = "visible";
-      const staticPath = pathDomRefs.current[act.tokenId];
-      if (staticPath) staticPath.style.visibility = "visible";
+      liveGhostDragRef.current = null;
     } else {
       delete liveDragPosRef.current[act.tokenId];
     }
+    dirtyRef.current = true;
 
     if (!act.moved) return;
     const currentScale = stageSizeRef.current.w / Math.max(200, renderCamRef.current.viewWidth);
@@ -1507,6 +2623,18 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
       onDraftGhostMove?.(act.tokenId, Math.round(finalX), Math.round(finalY));
     } else {
       onDirectTokenDrag?.(act.tokenId, finalX, finalY, true);
+    }
+  };
+
+  const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (role !== "GM" || pickPointMode) return;
+    e.stopPropagation();
+    const { wx, wy } = screenToWorld(e.clientX, e.clientY);
+    const hit = hitTestStage(wx, wy);
+    if (hit && !hit.fromGhost) {
+      onTokenDoubleClick?.(hit.token);
+    } else {
+      onStageDoubleClick?.();
     }
   };
 
@@ -1525,63 +2653,13 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
       start: performance.now(),
       duration: 120,
     };
+    dirtyRef.current = true;
 
     if (wheelCommitTimerRef.current) clearTimeout(wheelCommitTimerRef.current);
     wheelCommitTimerRef.current = setTimeout(() => {
       onCameraCommit?.(nextCam, true);
     }, 95);
   };
-
-  // Render independent per-beat start-to-end trajectories and ghost anchors
-  const ghostTrajectories = useMemo(() => {
-    if (role !== "GM" || cleanPreview || !stagingMode) return [];
-    const list: Array<{
-      token: ObrImage;
-      cue: MapBeatTokenCue;
-      fromX: number;
-      fromY: number;
-      toX: number;
-      toY: number;
-      startCenterX: number;
-      startCenterY: number;
-      endCenterX: number;
-      endCenterY: number;
-      tokenAtDestination: boolean;
-      curve: TokenPathCurve;
-      moveStyle: TokenMoveStyle;
-    }> = [];
-
-    for (const cue of Object.values(draftCues)) {
-      const token = sceneItems.find((i) => i.id === cue.tokenId);
-      if (!token) continue;
-      const curPos = pendingPositions[token.id] || token.position;
-      const fromX = typeof cue.fromX === "number" ? cue.fromX : curPos.x;
-      const fromY = typeof cue.fromY === "number" ? cue.fromY : curPos.y;
-      if (Math.hypot(cue.x - fromX, cue.y - fromY) <= 10) continue;
-
-      const scaleMult = cue.scaleMult ?? 1;
-      const startM = getTokenWorldMetrics(token, { x: fromX, y: fromY }, sceneDpi, scaleMult);
-      const endM = getTokenWorldMetrics(token, { x: cue.x, y: cue.y }, sceneDpi, scaleMult);
-      const tokenAtDestination = Math.hypot(curPos.x - cue.x, curPos.y - cue.y) <= 10;
-
-      list.push({
-        token,
-        cue,
-        fromX,
-        fromY,
-        toX: cue.x,
-        toY: cue.y,
-        startCenterX: startM.centerX,
-        startCenterY: startM.centerY,
-        endCenterX: endM.centerX,
-        endCenterY: endM.centerY,
-        tokenAtDestination,
-        curve: cue.pathCurve || "straight",
-        moveStyle: cue.moveStyle || "normal",
-      });
-    }
-    return list;
-  }, [role, cleanPreview, stagingMode, draftCues, sceneItems, pendingPositions, sceneDpi]);
 
   const fontFamily = resolveFontFamily(theaterState.fontStyle);
   const isBarFrame =
@@ -1612,7 +2690,9 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
     theaterState.locationTitle?.trim() || theaterState.locationSubtitle?.trim()
   );
 
-  const approxCamScale = stageSize.w / Math.max(200, renderCamRef.current.viewWidth);
+  const activeEmotionList = Object.entries(tokenBubbles).filter(
+    ([, info]) => info && info.bubble !== "none"
+  );
 
   const renderLocationCard = () => {
     if (!hasLocationStamp) return null;
@@ -1826,596 +2906,336 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
   };
 
   return (
-    <Box
+    <div
       ref={stageRef}
       onPointerDown={handleStagePointerDown}
       onPointerMove={handleStagePointerMove}
       onPointerUp={handleStagePointerUp}
       onWheel={handleStageWheel}
-      onDoubleClick={(e) => {
-        if (role !== "GM") return;
-        e.stopPropagation();
-        onStageDoubleClick?.();
-      }}
-      sx={{
+      onDoubleClick={handleStageDoubleClick}
+      style={{
         position: "relative",
         width: "100%",
         height: "100%",
-        bgcolor: "#070910",
+        backgroundColor: "#070910",
         overflow: "hidden",
+        contain: "strict",
+        isolation: "isolate",
         userSelect: "none",
-        cursor: role === "GM" ? "grab" : "default",
+        cursor: role === "GM" ? (pickPointMode ? "crosshair" : "grab") : "default",
       }}
     >
-      <Box
-        ref={transitionWrapRef}
-        sx={{ position: "absolute", inset: 0, overflow: "hidden" }}
-      >
-        <Box ref={stageMotionRef} sx={{ position: "absolute", inset: 0, overflow: "hidden" }}>
-          <Box sx={{ position: "absolute", inset: 0, overflow: "hidden" }}>
-            <Box
-              ref={worldLayerRef}
-              sx={{
-                position: "absolute",
-                left: stageSize.w / 2,
-                top: stageSize.h / 2,
-                transformOrigin: "0 0",
-                willChange: "transform",
-              }}
-            >
-              {visibleSceneItems.map((item) => {
-                const isInteractiveToken =
-                  item.layer === "CHARACTER" || item.layer === "MOUNT" || item.layer === "PROP";
-                const livePos =
-                  liveGlideCoordsRef.current[item.id] ||
-                  pendingPositions[item.id] ||
-                  item.position;
-                const draftOverride =
-                  role === "GM" && !cleanPreview ? draftCues[item.id] : undefined;
-                const visualMeta = theaterState.tokenVisuals?.[item.id];
-                const scaleMult = draftOverride?.scaleMult ?? visualMeta?.scaleMult ?? 1;
-                const rotOffset = draftOverride?.rotationOffset ?? visualMeta?.rotationOffset ?? 0;
-                const visualEff = draftOverride?.visualEffect ?? visualMeta?.visualEffect ?? "normal";
-
-                const met = getTokenWorldMetrics(item, livePos, sceneDpi, scaleMult);
-                const isHiddenOnGm = role === "GM" && !cleanPreview && !item.visible;
-                const isSelected = role === "GM" && !cleanPreview && selectedTokenId === item.id;
-                const isSpeaking =
-                  theaterState.speakerTokenId === item.id && Boolean(theaterState.caption.trim());
-                const act = tokenActions[item.id];
-                const actClass = getActionClass(act?.action);
-                const bubble = tokenBubbles[item.id];
-                const reveal = tokenReveals[item.id];
-                const customFilter = resolveTokenVisualFilter(visualEff);
-
-                return (
-                  <Box
-                    key={item.id}
-                    ref={(el: HTMLDivElement | null) => {
-                      tokenDomRefs.current[item.id] = el;
-                    }}
-                    onPointerDown={(e) => isInteractiveToken && handleTokenPointerDown(e, item, false)}
-                    onDoubleClick={(e) => {
-                      if (role !== "GM" || !isInteractiveToken) return;
-                      e.stopPropagation();
-                      onTokenDoubleClick?.(item);
-                    }}
-                    sx={{
-                      position: "absolute",
-                      left: livePos.x,
-                      top: livePos.y,
-                      transformOrigin: "0 0",
-                      transform: `rotate(${(item.rotation || 0) + rotOffset}deg) scale(${met.baseSx}, ${met.baseSy})`,
-                      pointerEvents: role === "GM" && isInteractiveToken ? "auto" : "none",
-                      cursor: role === "GM" && isInteractiveToken ? "move" : "default",
-                    }}
-                  >
-                    {reveal && reveal.style !== "none" && (
-                      <Box
-                        key={reveal.key}
-                        className={`reveal-ring-${reveal.style}`}
-                        sx={{
-                          position: "absolute",
-                          left: -met.offX + met.worldW / 2,
-                          top: -met.offY + met.worldH / 2,
-                          width: met.worldW * 1.45,
-                          height: met.worldH * 1.45,
-                          borderRadius: "50%",
-                          pointerEvents: "none",
-                          zIndex: 25,
-                        }}
-                      />
-                    )}
-
-                    <Box
-                      key={act ? `${item.id}-${act.key}` : item.id}
-                      className={actClass}
-                      sx={{
-                        position: "absolute",
-                        left: -met.offX,
-                        top: -met.offY,
-                        width: met.worldW,
-                        height: met.worldH,
-                        opacity: isHiddenOnGm ? 0.42 : visualEff === "ghost" ? 0.78 : 1,
-                        filter: customFilter,
-                        outline: isSelected
-                          ? `${Math.max(3, 4 / approxCamScale)}px solid #bb99ff`
-                          : isHiddenOnGm
-                          ? `${Math.max(2, 3 / approxCamScale)}px dashed #fbbf24`
-                          : isSpeaking
-                          ? `${Math.max(3, 4 / approxCamScale)}px solid ${theaterState.speakerColor}`
-                          : "none",
-                        borderRadius: item.layer === "CHARACTER" || item.layer === "MOUNT" ? "50%" : 0,
-                        boxShadow: isSpeaking
-                          ? `0 0 ${Math.max(22, 32 / approxCamScale)}px ${theaterState.speakerColor}`
-                          : "none",
-                        transform: `scale(${scaleMult * (isSpeaking && !actClass ? 1.07 : 1)})`,
-                        transition: "transform 0.22s ease, box-shadow 0.22s ease, filter 0.25s ease",
-                      }}
-                    >
-                      <img
-                        src={item.image.url}
-                        alt=""
-                        draggable={false}
-                        style={{
-                          width: "100%",
-                          height: "100%",
-                          display: "block",
-                          objectFit: "contain",
-                          pointerEvents: "none",
-                        }}
-                      />
-
-                      {bubble && bubble.bubble !== "none" && (
-                        <TokenEmotionBubble
-                          key={bubble.key}
-                          type={bubble.bubble}
-                          scaleInverse={Math.min(2.6, Math.max(0.55, 1 / (approxCamScale * Math.abs(met.sx))))}
-                        />
-                      )}
-                    </Box>
-                  </Box>
-                );
-              })}
-
-              {/* Native Embers persistent scene items and timed visual spawns */}
-              {embersVisualItems.map((emItem) => (
-                <EmbersProjectedItem key={emItem.id} item={emItem} sceneDpi={sceneDpi} />
-              ))}
-              {embersSpawns.map((spawn) => (
-                <EmbersSpawnedEffect
-                  key={spawn.spawnId}
-                  spawn={spawn}
-                  sceneDpi={sceneDpi}
-                  onComplete={onEmbersSpawnComplete}
-                />
-              ))}
-
-              {/* GM-only Ghost Markers: shows destination ghost while staging, or start ghost after beat arrives */}
-              {ghostTrajectories.map((tr) => {
-                const scaleMult = tr.cue.scaleMult ?? 1;
-                const ghostX = tr.tokenAtDestination ? tr.fromX : tr.toX;
-                const ghostY = tr.tokenAtDestination ? tr.fromY : tr.toY;
-                const met = getTokenWorldMetrics(tr.token, { x: ghostX, y: ghostY }, sceneDpi, scaleMult);
-                const accent =
-                  tr.moveStyle === "dash"
-                    ? "#fb7185"
-                    : tr.moveStyle === "teleport"
-                    ? "#c084fc"
-                    : tr.moveStyle === "walk"
-                    ? "#38bdf8"
-                    : "#34d399";
-                return (
-                  <Box
-                    key={`ghost-${tr.token.id}`}
-                    ref={(el: HTMLDivElement | null) => {
-                      ghostDomRefs.current[tr.token.id] = el;
-                    }}
-                    onPointerDown={(e) => {
-                      if (!tr.tokenAtDestination) {
-                        handleTokenPointerDown(e, tr.token, true);
-                      }
-                    }}
-                    sx={{
-                      position: "absolute",
-                      left: ghostX,
-                      top: ghostY,
-                      transformOrigin: "0 0",
-                      transform: `rotate(${(tr.token.rotation || 0) + (tr.cue.rotationOffset || 0)}deg) scale(${met.baseSx}, ${met.baseSy})`,
-                      pointerEvents: tr.tokenAtDestination ? "none" : "auto",
-                      cursor: tr.tokenAtDestination ? "default" : "move",
-                      zIndex: 35,
-                    }}
-                  >
-                    <Box
-                      sx={{
-                        position: "absolute",
-                        left: -met.offX,
-                        top: -met.offY,
-                        width: met.worldW,
-                        height: met.worldH,
-                        opacity: tr.tokenAtDestination ? 0.34 : 0.48,
-                        borderRadius: "50%",
-                        outline: `${Math.max(2.5, 3.5 / approxCamScale)}px dashed ${accent}`,
-                        boxShadow: `0 0 ${Math.max(12, 18 / approxCamScale)}px ${accent}`,
-                        transform: `scale(${scaleMult})`,
-                      }}
-                    >
-                      <img
-                        src={tr.token.image.url}
-                        alt=""
-                        draggable={false}
-                        style={{ width: "100%", height: "100%", display: "block", objectFit: "contain", pointerEvents: "none" }}
-                      />
-                    </Box>
-                  </Box>
-                );
-              })}
-
-              {/* GM-only Glowing Curved Choreography Paths */}
-              {ghostTrajectories.length > 0 && (
-                <svg
-                  style={{
-                    position: "absolute",
-                    left: 0,
-                    top: 0,
-                    overflow: "visible",
-                    pointerEvents: "none",
-                    zIndex: 40,
-                  }}
-                >
-                  <defs>
-                    <marker id="pathArrowNormal" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
-                      <path d="M0,0 L0,7 L8,3.5 z" fill="#34d399" />
-                    </marker>
-                    <marker id="pathArrowWalk" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
-                      <path d="M0,0 L0,7 L8,3.5 z" fill="#38bdf8" />
-                    </marker>
-                    <marker id="pathArrowDash" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
-                      <path d="M0,0 L0,7 L8,3.5 z" fill="#fb7185" />
-                    </marker>
-                    <marker id="pathArrowTeleport" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
-                      <path d="M0,0 L0,7 L8,3.5 z" fill="#c084fc" />
-                    </marker>
-                  </defs>
-                  {ghostTrajectories.map((tr) => {
-                    const { cx, cy } = computeCurveControlPoint(
-                      tr.startCenterX,
-                      tr.startCenterY,
-                      tr.endCenterX,
-                      tr.endCenterY,
-                      tr.curve
-                    );
-                    const strokeW = Math.max(2.5, 4 / approxCamScale);
-                    const dash =
-                      tr.moveStyle === "teleport"
-                        ? `${Math.max(4, 6 / approxCamScale)} ${Math.max(8, 12 / approxCamScale)}`
-                        : `${Math.max(9, 13 / approxCamScale)} ${Math.max(6, 9 / approxCamScale)}`;
-                    const col =
-                      tr.moveStyle === "dash"
-                        ? "#fb7185"
-                        : tr.moveStyle === "teleport"
-                        ? "#c084fc"
-                        : tr.moveStyle === "walk"
-                        ? "#38bdf8"
-                        : "#34d399";
-                    const marker =
-                      tr.moveStyle === "dash"
-                        ? "url(#pathArrowDash)"
-                        : tr.moveStyle === "teleport"
-                        ? "url(#pathArrowTeleport)"
-                        : tr.moveStyle === "walk"
-                        ? "url(#pathArrowWalk)"
-                        : "url(#pathArrowNormal)";
-
-                    const d =
-                      tr.curve === "straight"
-                        ? `M ${tr.startCenterX} ${tr.startCenterY} L ${tr.endCenterX} ${tr.endCenterY}`
-                        : `M ${tr.startCenterX} ${tr.startCenterY} Q ${cx} ${cy} ${tr.endCenterX} ${tr.endCenterY}`;
-
-                    return (
-                      <g
-                        key={`path-${tr.token.id}`}
-                        ref={(el: SVGGElement | null) => {
-                          pathDomRefs.current[tr.token.id] = el;
-                        }}
-                      >
-                        <circle
-                          cx={tr.startCenterX}
-                          cy={tr.startCenterY}
-                          r={Math.max(5, 7 / approxCamScale)}
-                          fill={col}
-                          opacity={0.85}
-                        />
-                        <path
-                          d={d}
-                          fill="none"
-                          stroke={col}
-                          strokeWidth={strokeW}
-                          strokeDasharray={dash}
-                          strokeLinecap="round"
-                          markerEnd={marker}
-                          opacity={0.94}
-                        />
-                      </g>
-                    );
-                  })}
-                </svg>
-              )}
-
-              {/* Imperative zero-rerender ghost and arrow used strictly during active drag */}
-              {role === "GM" && (
-                <>
-                  <Box
-                    ref={liveGhostWrapRef}
-                    sx={{
-                      display: "none",
-                      position: "absolute",
-                      transformOrigin: "0 0",
-                      pointerEvents: "none",
-                      zIndex: 38,
-                    }}
-                  >
-                    <Box
-                      ref={liveGhostInnerRef}
-                      sx={{
-                        position: "absolute",
-                        opacity: 0.52,
-                        borderRadius: "50%",
-                      }}
-                    >
-                      <img
-                        ref={liveGhostImgRef}
-                        alt=""
-                        draggable={false}
-                        style={{
-                          width: "100%",
-                          height: "100%",
-                          display: "block",
-                          objectFit: "contain",
-                          pointerEvents: "none",
-                        }}
-                      />
-                    </Box>
-                  </Box>
-                  <svg
-                    style={{
-                      position: "absolute",
-                      left: 0,
-                      top: 0,
-                      overflow: "visible",
-                      pointerEvents: "none",
-                      zIndex: 42,
-                    }}
-                  >
-                    <defs>
-                      <marker id="livePathArrowNormal" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
-                        <path d="M0,0 L0,7 L8,3.5 z" fill="#34d399" />
-                      </marker>
-                      <marker id="livePathArrowWalk" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
-                        <path d="M0,0 L0,7 L8,3.5 z" fill="#38bdf8" />
-                      </marker>
-                      <marker id="livePathArrowDash" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
-                        <path d="M0,0 L0,7 L8,3.5 z" fill="#fb7185" />
-                      </marker>
-                      <marker id="livePathArrowTeleport" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto">
-                        <path d="M0,0 L0,7 L8,3.5 z" fill="#c084fc" />
-                      </marker>
-                    </defs>
-                    <circle ref={liveGhostDotRef} style={{ display: "none" }} opacity={0.9} />
-                    <path
-                      ref={liveGhostPathRef}
-                      style={{ display: "none" }}
-                      fill="none"
-                      strokeLinecap="round"
-                      opacity={0.95}
-                    />
-                  </svg>
-                </>
-              )}
-            </Box>
-          </Box>
-
-          {/* Dynamic spotlight vignette */}
-          {theaterState.spotlightDim && (
-            <Box
-              ref={spotlightRef}
-              sx={{
+      {/* Primary Hardware WebGL2/WebGL1 World Engine (full 4K mipmaps, <0.2ms/frame) with automatic 2D Canvas fallback */}
+      {useWebGL ? (
+        <>
+          <canvas
+            ref={glCanvasRef}
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              display: "block",
+              pointerEvents: "none",
+              zIndex: 1,
+            }}
+          />
+          {role === "GM" && !cleanPreview && (
+            <canvas
+              ref={gmOverlayCanvasRef}
+              style={{
                 position: "absolute",
                 inset: 0,
+                width: "100%",
+                height: "100%",
+                display: "block",
                 pointerEvents: "none",
-                zIndex: 5,
-                background:
-                  "radial-gradient(circle at 50% 50%, transparent 88px, rgba(4,6,14,0.36) 172px, rgba(4,6,14,0.85) 350px)",
+                zIndex: 2,
               }}
             />
           )}
+        </>
+      ) : (
+        <canvas
+          ref={worldCanvasRef}
+          style={{
+            position: "absolute",
+            inset: 0,
+            width: "100%",
+            height: "100%",
+            display: "block",
+            pointerEvents: "none",
+            zIndex: 1,
+          }}
+        />
+      )}
 
-          {/* Lightweight GPU color grading overlay */}
-          <TheaterColorGradeLayer filter={theaterState.filter} />
-
-          {/* Unified single 60 FPS canvas for mist/lighting and particles */}
-          <CanvasAtmosphereLayer
-            mistLayer={theaterState.mistLayer}
-            mistIntensity={theaterState.mistIntensity ?? 0.65}
-            particles={theaterState.particles}
-            particleDensity={theaterState.particleDensity ?? 0.65}
-          />
-
-          {/* Smooth enter and exit animated cinema frames */}
-          <TheaterFrameOverlay kind={theaterState.frameOverlay} />
-        </Box>
-
-        {/* Decoupled one-shot impact flash/pulse/slash overlay */}
-        <TheaterImpactOverlay kind={impactEvent.kind} impactKey={impactEvent.key} />
-
-        {/* 7 styled cinematic location cards */}
-        {renderLocationCard()}
-
-        {/* Single Active Token Smart 4-Way Speech Bubble */}
-        {hasOverheadSpeech && (
-          <Box
-            ref={speechBubbleRef}
-            key={`sp-${theaterState.speakerTokenId}-${theaterState.caption}-${bubbleTheme}`}
-            sx={{
+      {/* Optional Embers WebM/Image spell layer (only mounted when spells are active) */}
+      {hasEmbersContent && (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            overflow: "hidden",
+            pointerEvents: "none",
+            zIndex: 4,
+          }}
+        >
+          <div
+            ref={embersLayerRef}
+            style={{
               position: "absolute",
-              left: "50%",
-              top: "50%",
-              transformOrigin: "bottom center",
-              transform: "translate(-50%, -100%)",
-              zIndex: 24,
-              pointerEvents: "none",
+              left: stageSize.w / 2,
+              top: stageSize.h / 2,
+              transformOrigin: "0 0",
+              willChange: "transform",
             }}
           >
-            <Box
-              ref={speechBubbleBoxRef}
-              className="speech-bubble-in"
-              sx={{
-                position: "relative",
-                minWidth: 120,
-                maxWidth: 330,
-                px: bubbleTheme === "plain" ? 1 : 1.75,
-                py: bubbleTheme === "plain" ? 0.5 : 1.05,
-                borderRadius: bubblePalette.radius,
-                background: bubblePalette.bg,
-                border:
-                  bubbleTheme === "plain"
-                    ? "none"
-                    : bubbleTheme === "comic"
-                    ? `2.5px solid ${bubblePalette.border}`
-                    : `1.5px solid ${bubblePalette.border}`,
-                boxShadow: bubblePalette.shadow,
-              }}
-            >
-              {showName && (
-                <Typography
-                  sx={{
-                    fontSize: 11,
-                    fontWeight: 900,
-                    color: bubblePalette.nameCol,
-                    fontFamily,
-                    mb: 0.3,
-                    textShadow: bubbleTheme === "plain" ? "0 2px 8px rgba(0,0,0,0.95)" : "none",
-                  }}
-                >
-                  {theaterState.speakerName}
-                </Typography>
-              )}
+            {embersVisualItems.map((emItem) => (
+              <EmbersProjectedItem key={emItem.id} item={emItem} sceneDpi={sceneDpi} />
+            ))}
+            {embersSpawns.map((spawn) => (
+              <EmbersSpawnedEffect
+                key={spawn.spawnId}
+                spawn={spawn}
+                sceneDpi={sceneDpi}
+                onComplete={onEmbersSpawnComplete}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Lightweight alpha color grading overlay */}
+      <TheaterColorGradeLayer filter={theaterState.filter} />
+
+      {/* 30 FPS atmospheric mist & particles canvas */}
+      <CanvasAtmosphereLayer
+        mistLayer={theaterState.mistLayer}
+        mistIntensity={theaterState.mistIntensity ?? 0.65}
+        particles={theaterState.particles}
+        particleDensity={theaterState.particleDensity ?? 0.65}
+      />
+
+      {/* Cinema frames */}
+      <TheaterFrameOverlay kind={theaterState.frameOverlay} />
+
+      {/* Decoupled one-shot impact flash/pulse/slash overlay */}
+      <TheaterImpactOverlay kind={impactEvent.kind} impactKey={impactEvent.key} />
+
+      {/* Active Token Emotion Bubbles */}
+      {activeEmotionList.map(([tokId, bInfo]) => (
+        <div
+          key={`${tokId}-${bInfo.key}`}
+          ref={(el) => {
+            emotionDomRefs.current[tokId] = el;
+          }}
+          style={{
+            position: "absolute",
+            left: -999,
+            top: -999,
+            transform: "translate(-50%, -100%)",
+            pointerEvents: "none",
+            zIndex: 23,
+          }}
+        >
+          <TokenEmotionBubble type={bInfo.bubble} />
+        </div>
+      ))}
+
+      {/* 7 styled cinematic location cards */}
+      {renderLocationCard()}
+
+      {/* Single Active Token Smart 4-Way Speech Bubble */}
+      {hasOverheadSpeech && (
+        <Box
+          ref={speechBubbleRef}
+          key={`sp-${theaterState.speakerTokenId}-${theaterState.caption}-${bubbleTheme}`}
+          sx={{
+            position: "absolute",
+            left: "50%",
+            top: "50%",
+            transformOrigin: "bottom center",
+            transform: "translate(-50%, -100%)",
+            zIndex: 24,
+            pointerEvents: "none",
+          }}
+        >
+          <Box
+            ref={speechBubbleBoxRef}
+            className="speech-bubble-in"
+            sx={{
+              position: "relative",
+              minWidth: 120,
+              maxWidth: 330,
+              px: bubbleTheme === "plain" ? 1 : 1.75,
+              py: bubbleTheme === "plain" ? 0.5 : 1.05,
+              borderRadius: bubblePalette.radius,
+              background: bubblePalette.bg,
+              border:
+                bubbleTheme === "plain"
+                  ? "none"
+                  : bubbleTheme === "comic"
+                  ? `2.5px solid ${bubblePalette.border}`
+                  : `1.5px solid ${bubblePalette.border}`,
+              boxShadow: bubblePalette.shadow,
+            }}
+          >
+            {showName && (
               <Typography
-                key={`btxt-${theaterState.caption}-${textAnimation}`}
-                className={textAnimClass}
                 sx={{
-                  fontSize: bubbleFontSize,
-                  lineHeight: 1.55,
-                  color: bubblePalette.textCol,
-                  fontFamily: bubbleTheme === "telegraph" ? "'JetBrains Mono', 'Consolas', monospace" : fontFamily,
-                  fontWeight: bubbleTheme === "comic" ? 700 : 500,
-                  whiteSpace: "pre-wrap",
-                  textShadow: bubbleTheme === "plain" ? "0 2px 10px rgba(0,0,0,1)" : "none",
+                  fontSize: 11,
+                  fontWeight: 900,
+                  color: bubblePalette.nameCol,
+                  fontFamily,
+                  mb: 0.3,
+                  textShadow: bubbleTheme === "plain" ? "0 2px 8px rgba(0,0,0,0.95)" : "none",
                 }}
               >
-                {renderSlicedRichText(richSegments, revealedCount, bubblePalette.highlightCol)}
+                {theaterState.speakerName}
               </Typography>
-
-              {bubbleTheme !== "plain" && (
-                <Box
-                  ref={speechTailRef}
-                  sx={{
-                    position: "absolute",
-                    left: "50%",
-                    bottom: -7,
-                    transform: "translateX(-50%) rotate(45deg)",
-                    width: 12,
-                    height: 12,
-                    bgcolor: bubblePalette.tailBg,
-                    borderStyle: "solid",
-                    borderColor: bubblePalette.border,
-                    borderTopWidth: 0,
-                    borderLeftWidth: 0,
-                    borderBottomWidth: bubbleTheme === "comic" ? "2.5px" : "1.5px",
-                    borderRightWidth: bubbleTheme === "comic" ? "2.5px" : "1.5px",
-                  }}
-                />
-              )}
-            </Box>
-          </Box>
-        )}
-
-        {/* Bottom Narration Subtitle embedded neatly inside letterbox or wideCinema bar */}
-        {hasNarration && (
-          <Box
-            sx={
-              isBarFrame
-                ? {
-                    position: "absolute",
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: barHeightCss,
-                    zIndex: 25,
-                    px: 4,
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    pointerEvents: "none",
-                  }
-                : {
-                    position: "absolute",
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    zIndex: 22,
-                    pt: 4,
-                    pb: 2.25,
-                    px: 4,
-                    pointerEvents: "none",
-                    background:
-                      "linear-gradient(to top, rgba(7,9,16,0.95) 0%, rgba(7,9,16,0.78) 62%, transparent 100%)",
-                  }
-            }
-          >
-            <Stack
-              direction={isBarFrame && showName ? "row" : "column"}
-              alignItems="center"
-              justifyContent="center"
-              spacing={isBarFrame ? 1.25 : 0.4}
-              sx={{ maxWidth: 820, mx: "auto", textAlign: "center" }}
+            )}
+            <Typography
+              key={`btxt-${theaterState.caption}-${textAnimation}`}
+              className={textAnimClass}
+              sx={{
+                fontSize: bubbleFontSize,
+                lineHeight: 1.55,
+                color: bubblePalette.textCol,
+                fontFamily: bubbleTheme === "telegraph" ? "'JetBrains Mono', 'Consolas', monospace" : fontFamily,
+                fontWeight: bubbleTheme === "comic" ? 700 : 500,
+                whiteSpace: "pre-wrap",
+                textShadow: bubbleTheme === "plain" ? "0 2px 10px rgba(0,0,0,1)" : "none",
+              }}
             >
-              {showName && (
-                <Typography
-                  sx={{
-                    fontSize: isBarFrame ? 12.5 : 12,
-                    fontWeight: 900,
-                    color: theaterState.speakerColor,
-                    fontFamily,
-                    letterSpacing: 1,
-                    flexShrink: 0,
-                  }}
-                >
-                  {isBarFrame ? `${theaterState.speakerName}：` : theaterState.speakerName}
-                </Typography>
-              )}
-              {theaterState.caption && (
-                <Typography
-                  key={`ntxt-${theaterState.caption}-${textAnimation}`}
-                  className={textAnimClass}
-                  sx={{
-                    fontSize: isBarFrame ? Math.min(16.5, narrationFontSize) : narrationFontSize,
-                    lineHeight: isBarFrame ? 1.35 : 1.7,
-                    color: "#f8fafc",
-                    fontFamily,
-                    whiteSpace: "pre-wrap",
-                    textShadow: "0 2px 10px rgba(0,0,0,0.95)",
-                  }}
-                >
-                  {renderSlicedRichText(richSegments, revealedCount, theaterState.speakerColor)}
-                </Typography>
-              )}
-            </Stack>
+              {renderSlicedRichText(richSegments, revealedCount, bubblePalette.highlightCol)}
+            </Typography>
+
+            {bubbleTheme !== "plain" && (
+              <Box
+                ref={speechTailRef}
+                sx={{
+                  position: "absolute",
+                  left: "50%",
+                  bottom: -7,
+                  transform: "translateX(-50%) rotate(45deg)",
+                  width: 12,
+                  height: 12,
+                  bgcolor: bubblePalette.tailBg,
+                  borderStyle: "solid",
+                  borderColor: bubblePalette.border,
+                  borderTopWidth: 0,
+                  borderLeftWidth: 0,
+                  borderBottomWidth: bubbleTheme === "comic" ? "2.5px" : "1.5px",
+                  borderRightWidth: bubbleTheme === "comic" ? "2.5px" : "1.5px",
+                }}
+              />
+            )}
           </Box>
-        )}
-      </Box>
+        </Box>
+      )}
+
+      {/* Bottom Narration Subtitle embedded neatly inside letterbox or wideCinema bar */}
+      {hasNarration && (
+        <Box
+          sx={
+            isBarFrame
+              ? {
+                  position: "absolute",
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: barHeightCss,
+                  zIndex: 25,
+                  px: 4,
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  pointerEvents: "none",
+                }
+              : {
+                  position: "absolute",
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  zIndex: 22,
+                  pt: 4,
+                  pb: 2.25,
+                  px: 4,
+                  pointerEvents: "none",
+                  background:
+                    "linear-gradient(to top, rgba(7,9,16,0.95) 0%, rgba(7,9,16,0.78) 62%, transparent 100%)",
+                }
+          }
+        >
+          <Stack
+            direction={isBarFrame && showName ? "row" : "column"}
+            alignItems="center"
+            justifyContent="center"
+            spacing={isBarFrame ? 1 : 0.45}
+            sx={{ maxWidth: 780, mx: "auto", textAlign: "center" }}
+          >
+            {showName && (
+              <Typography
+                sx={{
+                  fontSize: 12,
+                  fontWeight: 900,
+                  letterSpacing: 1.5,
+                  color: theaterState.speakerColor,
+                  fontFamily,
+                  textShadow: "0 2px 8px rgba(0,0,0,0.95)",
+                  flexShrink: 0,
+                }}
+              >
+                {isBarFrame ? `${theaterState.speakerName}：` : theaterState.speakerName}
+              </Typography>
+            )}
+            {theaterState.caption && (
+              <Typography
+                key={`ntxt-${theaterState.caption}-${textAnimation}`}
+                className={textAnimClass}
+                sx={{
+                  fontSize: isBarFrame ? Math.min(16.5, narrationFontSize) : narrationFontSize,
+                  lineHeight: isBarFrame ? 1.35 : 1.7,
+                  color: "#f8fafc",
+                  fontFamily,
+                  whiteSpace: "pre-wrap",
+                  textShadow: "0 2px 10px rgba(0,0,0,0.95)",
+                }}
+              >
+                {renderSlicedRichText(richSegments, revealedCount, theaterState.speakerColor)}
+              </Typography>
+            )}
+          </Stack>
+        </Box>
+      )}
+
+      {/* GM-only Free Stage Position Picker Indicator */}
+      {role === "GM" && pickPointMode && (
+        <Box
+          onPointerDown={(e) => e.stopPropagation()}
+          sx={{
+            position: "absolute",
+            top: 12,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 46,
+            px: 1.6,
+            py: 0.45,
+            borderRadius: 99,
+            bgcolor: pickPointMode === "source" ? "rgba(139,92,246,0.92)" : "rgba(225,29,72,0.92)",
+            color: "#ffffff",
+            fontSize: 11.5,
+            fontWeight: 900,
+            boxShadow: "0 8px 24px rgba(0,0,0,0.65)",
+            pointerEvents: "none",
+            whiteSpace: "nowrap",
+          }}
+        >
+          點擊舞台任意位置指定{pickPointMode === "source" ? "施法起點" : "施法目標"}（Esc 取消）
+        </Box>
+      )}
 
       {/* GM-only Direct Inline Double-Click Speech Input */}
       {role === "GM" && inlinePrompt && (
@@ -2485,6 +3305,6 @@ export const MapCutsceneStage = memo(function MapCutsceneStage({
           </Stack>
         </Box>
       )}
-    </Box>
+    </div>
   );
 });

@@ -2,20 +2,23 @@ import React, { useEffect, useRef } from "react";
 
 function useHeightMonitor(setHeight: (height: number) => void) {
   const heightReferenceDivRef = useRef<HTMLDivElement>(null);
+  const setHeightRef = useRef(setHeight);
+  setHeightRef.current = setHeight;
 
   useEffect(() => {
-    if (!heightReferenceDivRef.current) return;
+    const el = heightReferenceDivRef.current;
+    if (!el) return;
     const resizeObserver = new ResizeObserver((entries) => {
       if (entries.length > 0) {
         const height = entries[0].borderBoxSize[0].blockSize;
-        setHeight(height);
+        setHeightRef.current(height);
       }
     });
-    resizeObserver.observe(heightReferenceDivRef.current);
+    resizeObserver.observe(el);
     return () => {
       resizeObserver.disconnect();
     };
-  }, [heightReferenceDivRef, setHeight]);
+  }, []);
 
   return heightReferenceDivRef;
 }

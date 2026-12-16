@@ -1339,7 +1339,19 @@ export function SlideshowModal() {
     const canNavigate = role === "GM" || !isPlayerLockedLive;
 
     return (
-      <Box sx={{ position: "relative", width: "100vw", height: "100vh", bgcolor: "#0b0d17", color: "#f8fafc", overflow: "hidden" }}>
+      <Box
+        sx={{
+          position: "relative",
+          width: "100vw",
+          height: "100vh",
+          bgcolor: "#090b13",
+          color: "#f8fafc",
+          overflow: "hidden",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
         {!viewingChapter || !currentSlide ? (
           <Box sx={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
             <Typography sx={{ fontSize: 14, color: "rgba(255,255,255,0.5)", fontWeight: "bold" }}>
@@ -1347,7 +1359,19 @@ export function SlideshowModal() {
             </Typography>
           </Box>
         ) : (
-          <SlideStageCanvas slide={currentSlide} />
+          <Box
+            sx={{
+              position: "relative",
+              width: isPlayerLiveImmersion ? "min(94vw, calc(92vh * 16 / 9))" : "100%",
+              height: isPlayerLiveImmersion ? "min(92vh, calc(94vw * 9 / 16))" : "100%",
+              borderRadius: isPlayerLiveImmersion ? 2.5 : 0,
+              overflow: "hidden",
+              boxShadow: isPlayerLiveImmersion ? "0 24px 70px rgba(0,0,0,0.8)" : "none",
+              border: isPlayerLiveImmersion ? "1px solid rgba(187,153,255,0.22)" : "none",
+            }}
+          >
+            <SlideStageCanvas slide={currentSlide} />
+          </Box>
         )}
 
         {/* During live DM broadcast, players see pure stage with no close button or chrome */}
@@ -1785,7 +1809,7 @@ export function SlideshowModal() {
   };
 
   return (
-    <Box sx={{ width: "100vw", height: "100vh", display: "flex", flexDirection: "column", bgcolor: "#1e2235", color: "#f8fafc", overflow: "hidden" }}>
+    <Box sx={{ width: "100vw", height: "100vh", display: "flex", flexDirection: "column", bgcolor: "#222639", color: "#f8fafc", overflow: "hidden" }}>
       <input ref={bgFileInputRef} type="file" accept="image/*" hidden onChange={(e) => handleLocalUpload(e, "imageUrl")} />
       <input ref={leftPortraitInputRef} type="file" accept="image/*" hidden onChange={(e) => handleLocalUpload(e, "leftPortraitUrl")} />
       <input ref={centerPortraitInputRef} type="file" accept="image/*" hidden onChange={(e) => handleLocalUpload(e, "centerPortraitUrl")} />

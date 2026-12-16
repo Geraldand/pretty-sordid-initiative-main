@@ -44,20 +44,30 @@ interface CanvasAtmosphereLayerProps {
 
 const RUNE_GLYPHS = ["ᚠ", "ᚢ", "ᚦ", "ᚨ", "ᚱ", "ᚲ", "ᚷ", "ᚹ", "ᚺ", "ᛁ", "ᛃ", "ᛇ", "ᛉ", "ᛊ", "ᛏ", "ᛒ", "ᛖ", "ᛗ", "ᛚ", "ᛟ"];
 
-// Pre-bake radial glow sprite onto a tiny offscreen canvas to avoid per-frame gradient allocation
-function createGlowSprite(size: number, stops: Array<[number, string]>): HTMLCanvasElement {
+// Module-level sprite cache so switching mist/particles never re-allocates offscreen canvases
+const GLOW_SPRITE_CACHE = new Map<string, HTMLCanvasElement>();
+
+function getCachedGlowSprite(
+  cacheKey: string,
+  size: number,
+  stops: Array<[number, string]>
+): HTMLCanvasElement {
+  const cached = GLOW_SPRITE_CACHE.get(cacheKey);
+  if (cached) return cached;
   const c = document.createElement("canvas");
   c.width = size;
   c.height = size;
   const gctx = c.getContext("2d");
-  if (!gctx) return c;
-  const half = size / 2;
-  const grad = gctx.createRadialGradient(half, half, 0, half, half, half);
-  for (const [offset, color] of stops) {
-    grad.addColorStop(offset, color);
+  if (gctx) {
+    const half = size / 2;
+    const grad = gctx.createRadialGradient(half, half, 0, half, half, half);
+    for (const [offset, color] of stops) {
+      grad.addColorStop(offset, color);
+    }
+    gctx.fillStyle = grad;
+    gctx.fillRect(0, 0, size, size);
   }
-  gctx.fillStyle = grad;
-  gctx.fillRect(0, 0, size, size);
+  GLOW_SPRITE_CACHE.set(cacheKey, c);
   return c;
 }
 
@@ -117,6 +127,12 @@ export function CanvasAtmosphereLayer({
 
   const isActive = resolvedMist !== "none" || resolvedParticles !== "none";
 
+  // Keep continuous sliders in refs so dragging never tears down the RAF loop or reallocates canvas
+  const mistIntensityRef = useRef(mistIntensity);
+  mistIntensityRef.current = mistIntensity;
+  const particleDensityRef = useRef(particleDensity);
+  particleDensityRef.current = particleDensity;
+
   useEffect(() => {
     if (!isActive) return;
     const canvas = canvasRef.current;
@@ -127,60 +143,59 @@ export function CanvasAtmosphereLayer({
     let rafId = 0;
     let width = Math.max(100, canvas.clientWidth);
     let height = Math.max(100, canvas.clientHeight);
-    let dpr = Math.min(1.5, window.devicePixelRatio || 1);
+    // Keep atmosphere canvas at 1x DPR for low-end GPU fill-rate efficiency
+    const dpr = 1;
 
     const resize = () => {
       width = Math.max(100, canvas.clientWidth);
       height = Math.max(100, canvas.clientHeight);
-      dpr = Math.min(1.5, window.devicePixelRatio || 1);
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
+      const nextW = Math.floor(width * dpr);
+      const nextH = Math.floor(height * dpr);
+      if (canvas.width !== nextW) canvas.width = nextW;
+      if (canvas.height !== nextH) canvas.height = nextH;
     };
     resize();
 
     const ro = new ResizeObserver(resize);
     ro.observe(canvas);
 
-    const safeMistInt = Math.max(0.1, Math.min(1, mistIntensity));
-    const safeDensity = Math.max(0.15, Math.min(1, particleDensity));
-
-    // Pre-baked offscreen glow sprites for zero-allocation particle rendering
-    const starHaloSprite = createGlowSprite(48, [
+    // Module-cached offscreen glow sprites (zero canvas allocation on effect switches)
+    const starHaloSprite = getCachedGlowSprite("starHalo", 48, [
       [0, "rgba(255, 250, 220, 0.92)"],
       [0.35, "rgba(253, 224, 71, 0.34)"],
       [1, "rgba(253, 224, 71, 0)"],
     ]);
-    const snowSprite = createGlowSprite(32, [
+    const snowSprite = getCachedGlowSprite("snow", 32, [
       [0, "rgba(255, 255, 255, 0.95)"],
       [0.6, "rgba(255, 255, 255, 0.35)"],
       [1, "rgba(255, 255, 255, 0)"],
     ]);
-    const emberSprite = createGlowSprite(40, [
+    const emberSprite = getCachedGlowSprite("ember", 40, [
       [0, "rgba(254, 240, 138, 1)"],
       [0.45, "rgba(249, 115, 22, 0.75)"],
       [1, "rgba(239, 68, 68, 0)"],
     ]);
-    const fireflySprite = createGlowSprite(40, [
+    const fireflySprite = getCachedGlowSprite("firefly", 40, [
       [0, "rgba(236, 252, 203, 1)"],
       [0.4, "rgba(163, 230, 53, 0.62)"],
       [1, "rgba(132, 204, 22, 0)"],
     ]);
-    const dustSprite = createGlowSprite(32, [
+    const dustSprite = getCachedGlowSprite("dust", 32, [
       [0, "rgba(254, 243, 199, 0.9)"],
       [1, "rgba(251, 191, 36, 0)"],
     ]);
     const sporeSprites = [
-      createGlowSprite(36, [
+      getCachedGlowSprite("spore0", 36, [
         [0, "rgba(240, 253, 250, 0.92)"],
         [0.45, "rgba(45, 212, 191, 0.58)"],
         [1, "rgba(45, 212, 191, 0)"],
       ]),
-      createGlowSprite(36, [
+      getCachedGlowSprite("spore1", 36, [
         [0, "rgba(240, 253, 250, 0.92)"],
         [0.45, "rgba(168, 85, 247, 0.58)"],
         [1, "rgba(168, 85, 247, 0)"],
       ]),
-      createGlowSprite(36, [
+      getCachedGlowSprite("spore2", 36, [
         [0, "rgba(240, 253, 250, 0.92)"],
         [0.45, "rgba(56, 189, 248, 0.58)"],
         [1, "rgba(56, 189, 248, 0)"],
@@ -193,12 +208,12 @@ export function CanvasAtmosphereLayer({
         : resolvedMist === "poisonmist"
         ? "18, 92, 68"
         : "184, 198, 216";
-    const mistPuffSprite = createGlowSprite(128, [
+    const mistPuffSprite = getCachedGlowSprite(`mist_${mistRgb}`, 128, [
       [0, `rgba(${mistRgb}, 1)`],
       [0.55, `rgba(${mistRgb}, 0.42)`],
       [1, `rgba(${mistRgb}, 0)`],
     ]);
-    const moonPatchSprite = createGlowSprite(96, [
+    const moonPatchSprite = getCachedGlowSprite("moonPatch", 96, [
       [0, "rgba(203, 213, 225, 0.95)"],
       [1, "rgba(148, 163, 184, 0)"],
     ]);
@@ -229,8 +244,8 @@ export function CanvasAtmosphereLayer({
       return 32;
     };
 
-    const totalCount = Math.round(getBaseCount() * safeDensity * (compact ? 0.45 : 1));
-    const units: ParticleUnit[] = Array.from({ length: totalCount }, (_, i) => {
+    const maxPoolCount = Math.round(getBaseCount() * (compact ? 0.45 : 1));
+    const units: ParticleUnit[] = Array.from({ length: maxPoolCount }, (_, i) => {
       const rand = (seedOffset: number) => {
         const s = Math.sin((i + 1) * 91.7 + seedOffset * 13.3) * 43758.5453;
         return s - Math.floor(s);
@@ -250,12 +265,16 @@ export function CanvasAtmosphereLayer({
       };
     });
 
+    let safeMistInt = Math.max(0.1, Math.min(1, mistIntensityRef.current));
+    let activeUnitCount = Math.max(0, Math.min(units.length, Math.round(maxPoolCount * Math.max(0.15, Math.min(1, particleDensityRef.current)))));
+
     let shootingStar: ShootingStar | null = null;
     let nextStarCooldown = 1.8;
     let prevTime = performance.now();
 
     const drawMist = (t: number, dt: number) => {
       if (resolvedMist === "none") return;
+      safeMistInt = Math.max(0.1, Math.min(1, mistIntensityRef.current));
 
       if (resolvedMist === "sunbeams") {
         ctx.save();
@@ -358,7 +377,7 @@ export function CanvasAtmosphereLayer({
 
       if (resolvedParticles === "starlight") {
         ctx.save();
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           u.x += Math.sin(t * 0.25 + u.phase) * 4 * dt;
           u.y -= (3 + u.speed * 3) * dt;
@@ -438,7 +457,7 @@ export function CanvasAtmosphereLayer({
         ctx.save();
         ctx.lineCap = "round";
         ctx.lineWidth = isStorm ? 1.5 : 1.1;
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           const vy = u.vy * speedMult;
           u.x += windX * dt;
@@ -464,7 +483,7 @@ export function CanvasAtmosphereLayer({
       if (resolvedParticles === "snow" || resolvedParticles === "blizzard") {
         const isBlizzard = resolvedParticles === "blizzard";
         ctx.save();
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           u.y += (isBlizzard ? 110 + u.size * 22 : 24 + u.size * 11) * dt;
           u.x += (isBlizzard ? -190 + Math.sin(t * 2 + u.phase) * 35 : Math.sin(t * u.speed + u.phase) * 22 + 10) * dt;
@@ -487,7 +506,7 @@ export function CanvasAtmosphereLayer({
         const isSparks = resolvedParticles === "sparks";
         ctx.save();
         ctx.globalCompositeOperation = "screen";
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           const vy = isSparks ? -(120 + u.speed * 95) : -(32 + u.speed * 42);
           const vx = isSparks ? Math.sin(t * 5 + u.phase) * 85 : Math.sin(t * 1.8 * u.speed + u.phase) * 32;
@@ -524,7 +543,7 @@ export function CanvasAtmosphereLayer({
         const isSpores = resolvedParticles === "spores";
         ctx.save();
         ctx.globalCompositeOperation = "screen";
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           u.x += Math.cos(t * 0.55 * u.speed + u.phase) * (isSpores ? 14 : 26) * dt;
           u.y += (isSpores ? -(6 + u.speed * 8) : Math.sin(t * 0.8 * u.speed + u.phase * 1.3) * 18) * dt;
@@ -546,7 +565,7 @@ export function CanvasAtmosphereLayer({
       if (resolvedParticles === "arcane") {
         ctx.save();
         ctx.globalCompositeOperation = "screen";
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           u.y -= (20 + u.speed * 26) * dt;
           u.x += Math.sin(t * u.speed + u.phase) * 14 * dt;
@@ -568,7 +587,7 @@ export function CanvasAtmosphereLayer({
         ctx.globalCompositeOperation = "screen";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           u.y -= (14 + u.speed * 16) * dt;
           u.x += Math.sin(t * 0.8 + u.phase) * 10 * dt;
@@ -592,7 +611,7 @@ export function CanvasAtmosphereLayer({
       }
 
       if (resolvedParticles === "feathers") {
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           u.y += (14 + u.speed * 14) * dt;
           u.x += Math.sin(t * 0.9 * u.speed + u.phase) * 32 * dt;
@@ -621,7 +640,7 @@ export function CanvasAtmosphereLayer({
       }
 
       if (resolvedParticles === "bats") {
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           const dir = i % 2 === 0 ? 1 : -1;
           u.x += dir * (58 + u.speed * 42) * dt;
@@ -649,7 +668,7 @@ export function CanvasAtmosphereLayer({
       }
 
       if (resolvedParticles === "bubbles") {
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           u.y -= (26 + u.speed * 28) * dt;
           u.x += Math.sin(t * 2 + u.phase) * 18 * dt;
@@ -679,7 +698,7 @@ export function CanvasAtmosphereLayer({
       if (resolvedParticles === "leaves" || resolvedParticles === "petals" || resolvedParticles === "ash") {
         const isPetal = resolvedParticles === "petals";
         const isAsh = resolvedParticles === "ash";
-        for (let i = 0; i < units.length; i++) {
+        for (let i = 0; i < activeUnitCount; i++) {
           const u = units[i];
           u.y += (isAsh ? 16 : 32) * u.speed * dt;
           u.x += (Math.sin(t * u.speed + u.phase) * 34 + (isAsh ? -8 : 18)) * dt;
@@ -720,7 +739,7 @@ export function CanvasAtmosphereLayer({
 
       // Warm floating dust motes using pre-baked sprite
       ctx.save();
-      for (let i = 0; i < units.length; i++) {
+      for (let i = 0; i < activeUnitCount; i++) {
         const u = units[i];
         u.x += Math.sin(t * 0.4 + u.phase) * 10 * dt;
         u.y -= (5 + u.speed * 6) * dt;
@@ -736,18 +755,30 @@ export function CanvasAtmosphereLayer({
       ctx.restore();
     };
 
+    let lastDrawTime = 0;
+    const MIN_FRAME_MS = 32; // ~30 FPS cap saves ~65% GPU/CPU on integrated graphics
+
     const tick = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0.001, (now - prevTime) / 1000));
+      rafId = window.requestAnimationFrame(tick);
+      if (now - lastDrawTime < MIN_FRAME_MS) return;
+      lastDrawTime = now;
+
+      const dt = Math.min(0.06, Math.max(0.001, (now - prevTime) / 1000));
       prevTime = now;
       const t = now / 1000;
+      activeUnitCount = Math.max(
+        0,
+        Math.min(
+          units.length,
+          Math.round(maxPoolCount * Math.max(0.15, Math.min(1, particleDensityRef.current)))
+        )
+      );
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
       drawMist(t, dt);
       drawParticles(t, dt);
-
-      rafId = window.requestAnimationFrame(tick);
     };
 
     rafId = window.requestAnimationFrame(tick);
@@ -756,7 +787,7 @@ export function CanvasAtmosphereLayer({
       window.cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [isActive, resolvedMist, mistIntensity, resolvedParticles, particleDensity, compact]);
+  }, [isActive, resolvedMist, resolvedParticles, compact]);
 
   if (!isActive) return null;
 

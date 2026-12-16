@@ -13,6 +13,19 @@ export default defineConfig({
         status: resolve(__dirname, "src/status/status.html"),
         background: resolve(__dirname, "background.html"),
       },
+      output: {
+        manualChunks(id) {
+          if (id.includes("@mui/") || id.includes("@emotion/")) {
+            return "vendor-mui";
+          }
+          if (id.includes("@owlbear-rodeo/sdk")) {
+            return "vendor-obr";
+          }
+          if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
+            return "vendor-react";
+          }
+        },
+      },
     },
   },
 });

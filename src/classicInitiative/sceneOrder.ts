@@ -5,22 +5,22 @@ import { useEffect, useState } from "react";
 
 /** Sort items in place and write sorted order to the scene. */
 export function sortList(items: InitiativeItem[], sortAscending = false) {
-  // Sort items
-  const sorted = items.sort(
+  // Sort a copy of items so React state is never mutated in place
+  const sorted = [...items].sort(
     sortAscending
       ? (a, b) => parseFloat(a.count) - parseFloat(b.count)
       : (a, b) => parseFloat(b.count) - parseFloat(a.count),
   );
 
-  // Build a index: id object to represent initiative order
-  let order: Order = {};
+  // Build an index: id object to represent initiative order
+  const order: Order = {};
   for (let i = 0; i < sorted.length; i++) {
-    order = { ...order, [i]: sorted[i].id };
+    order[i] = sorted[i].id;
   }
 
   OBR.scene.setMetadata({ [getPluginId("order")]: order });
 
-  return items;
+  return sorted;
 }
 
 /** A hook that provides up to date access to the initiative order stored in the scene. */

@@ -3,7 +3,12 @@ import { getPluginId } from "./getPluginId";
 import { isPlainObject } from "./isPlainObject";
 import { sortFromOrder } from "../classicInitiative/sceneOrder";
 import { InitiativeItem, TokenStatus, cleanTokenStatus } from "../components/InitiativeItem";
-import { DEFAULT_TURN_ECONOMY, TurnEconomyState } from "./characterSheetBridge";
+import {
+  DEFAULT_TURN_ECONOMY,
+  TurnEconomyState,
+  StatusExpiryEntry,
+  broadcastStatusExpiryEvents,
+} from "./characterSheetBridge";
 import { parseCollabState } from "./roomCollabStore";
 import { labelItem, selectItem } from "./findItem";
 import {
@@ -181,6 +186,7 @@ export async function stepCombatTurnFromScene(
   const target = unified[newIndex];
   const now = Date.now();
   const expiredNotices: string[] = [];
+  const expiredEntries: StatusExpiryEntry[] = [];
 
   const nextEvents = combatEvents
     .map((ev) => {
@@ -236,17 +242,27 @@ export async function stepCombatTurnFromScene(
           if (shouldTickThisToken && Array.isArray(metadata.statuses)) {
             const actorName = (item as any).text?.plainText || item.name || "單位";
             const kept: TokenStatus[] = [];
+            const expiredOnThisToken: string[] = [];
             for (const st of metadata.statuses as TokenStatus[]) {
               if ((st.unit || "round") === "round" && st.duration > 0) {
                 const nextDur = st.duration - 1;
                 if (nextDur <= 0) {
                   expiredNotices.push(`${actorName} 的 ${st.name}`);
+                  expiredOnThisToken.push(st.name);
                 } else {
                   kept.push(cleanTokenStatus({ ...st, duration: nextDur }));
                 }
               } else if (st.duration !== 0) {
                 kept.push(cleanTokenStatus(st));
               }
+            }
+            if (expiredOnThisToken.length > 0) {
+              expiredEntries.push({
+                tokenId: item.id,
+                tokenName: actorName,
+                statuses: expiredOnThisToken,
+                reason: "round",
+              });
             }
             metadata.statuses = kept;
           }
@@ -255,6 +271,9 @@ export async function stepCombatTurnFromScene(
     );
   }
 
+  if (expiredEntries.length > 0) {
+    await broadcastStatusExpiryEvents(expiredEntries);
+  }
   if (expiredNotices.length > 0) {
     OBR.notification.show(`狀態到期：${expiredNotices.join("、")}`, "INFO").catch(() => {});
   }

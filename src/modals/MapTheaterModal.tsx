@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useRef, useMemo } from "react";
+import { startTransition, useCallback, useEffect, useState, useRef, useMemo } from "react";
 import OBR, { Image as ObrImage, Item, isImage, Player } from "@owlbear-rodeo/sdk";
 import {
   Box,
@@ -87,6 +87,8 @@ import {
   SlideTypewriterSpeed,
   MapDirectorPreset,
   MAP_DIRECTOR_PRESETS,
+  TheaterActorLibraryEntry,
+  TheaterVirtualActor,
   setLiveTheaterBeacon,
   parseLiveTheaterBeacon,
   saveMapTheaterCache,
@@ -95,6 +97,8 @@ import {
   saveMapScriptsToIDB,
   loadCustomMapPresetsFromIDB,
   saveCustomMapPresetsToIDB,
+  loadMapActorLibraryFromIDB,
+  saveMapActorLibraryToIDB,
   sendSlideshowBroadcast,
   subscribeSlideshowBroadcast,
   THEATER_RETURN_BAR_ID,
@@ -421,8 +425,68 @@ const DEFAULT_MAP_STATE: MapTheaterState = {
   nameplateStyle: "pill",
   fontStyle: "serif",
   tokenVisuals: {},
+  virtualActors: [],
+  virtualOnly: false,
   updatedAt: 0,
 };
+
+function isVirtualActorId(id?: string | null): boolean {
+  return Boolean(id && id.startsWith("virt_"));
+}
+
+function virtualActorToStageItem(va: TheaterVirtualActor, sceneDpi: number): ObrImage {
+  const dpi = sceneDpi || 150;
+  const w = Math.max(32, va.width || dpi);
+  const h = Math.max(32, va.height || dpi);
+  return {
+    id: va.id,
+    type: "IMAGE",
+    name: va.name || "檔案庫角色",
+    layer: "CHARACTER",
+    visible: va.visible !== false,
+    locked: false,
+    zIndex: 999900,
+    position: { x: va.x, y: va.y },
+    rotation: va.rotation || 0,
+    scale: { x: 1, y: 1 },
+    lastModified: "",
+    lastModifiedUserId: "",
+    createdUserId: "",
+    metadata: { __virtualTheaterActor: true },
+    image: {
+      url: va.imageUrl,
+      width: w,
+      height: h,
+      mime: "image/png",
+    },
+    grid: {
+      dpi,
+      offset: { x: w / 2, y: h / 2 },
+    },
+    text: {
+      richText: [],
+      plainText: va.name || "檔案庫角色",
+      style: {
+        padding: 8,
+        fontFamily: "Roboto",
+        fontSize: 24,
+        fontWeight: 400,
+        textAlign: "CENTER",
+        textAlignVertical: "MIDDLE",
+        fillColor: "#ffffff",
+        fillOpacity: 1,
+        strokeColor: "#000000",
+        strokeOpacity: 1,
+        strokeWidth: 0,
+        lineHeight: 1.2,
+      },
+      type: "PLAIN",
+      width: "AUTO",
+      height: "AUTO",
+    },
+    textItemType: "LABEL",
+  };
+}
 
 type StudioMode = "live" | "script";
 type InspectorTab = "actor" | "spell" | "instant" | "director";
@@ -561,8 +625,7 @@ function FrostedSelectMenu({
             zIndex: 90,
             p: 0.55,
             borderRadius: 2.5,
-            bgcolor: isDark ? "rgba(22,26,42,0.97)" : "#ffffff",
-            backdropFilter: "blur(14px)",
+            bgcolor: isDark ? "rgba(22,26,42,0.98)" : "#ffffff",
             border: `1px solid ${isDark ? "rgba(255,255,255,0.14)" : "rgba(15,23,42,0.14)"}`,
             boxShadow: "0 16px 38px rgba(0,0,0,0.68)",
             maxHeight: 220,
@@ -669,6 +732,10 @@ export function MapTheaterModal() {
   const [spellSearch, setSpellSearch] = useState<string>("");
   const [spellSourceChoice, setSpellSourceChoice] = useState<string>("__SELECTED__");
   const [spellTargetChoice, setSpellTargetChoice] = useState<string>("__PREV__");
+  const [pickSpellPointMode, setPickSpellPointMode] = useState<"source" | "target" | null>(null);
+  const [customSpellSourcePos, setCustomSpellSourcePos] = useState<{ x: number; y: number } | null>(null);
+  const [customSpellTargetPos, setCustomSpellTargetPos] = useState<{ x: number; y: number } | null>(null);
+  const [actorLibrary, setActorLibrary] = useState<TheaterActorLibraryEntry[]>([]);
   const [sceneEmbersItems, setSceneEmbersItems] = useState<ObrImage[]>([]);
   const [embersSpawns, setEmbersSpawns] = useState<EmbersVisualSpawnPacket[]>([]);
   const seenEmbersSpawnIdsRef = useRef<Set<string>>(new Set());
@@ -686,11 +753,14 @@ export function MapTheaterModal() {
 
     // Forward spawn packet to locked broadcast viewers so players see complete animations too
     if (forwardToPlayers && roleRef.current === "GM" && isLiveRef.current) {
-      sendSlideshowBroadcast({
-        type: "MAP_THEATER_EMBERS_SPAWN",
-        spawn: packet,
-        targetPlayerIds: targetsRef.current,
-      }).catch(() => {});
+      sendSlideshowBroadcast(
+        {
+          type: "MAP_THEATER_EMBERS_SPAWN",
+          spawn: packet,
+          targetPlayerIds: targetsRef.current,
+        },
+        "REMOTE"
+      ).catch(() => {});
     }
   }, []);
 
@@ -732,6 +802,9 @@ export function MapTheaterModal() {
 
   const stateRef = useRef<MapTheaterState>(theaterState);
   const roleRef = useRef<"GM" | "PLAYER">(role);
+  const currentPlayerIdRef = useRef<string>("");
+  const remoteTokenTargetsRef = useRef<Record<string, { x: number; y: number; ts: number }>>({});
+  const realSceneItemsRef = useRef<ObrImage[]>(sceneItems);
   const sceneItemsRef = useRef<ObrImage[]>(sceneItems);
   const pendingPositionsRef = useRef(pendingPositions);
   const selectedTokenIdRef = useRef<string | null>(selectedTokenId);
@@ -755,9 +828,21 @@ export function MapTheaterModal() {
   const autoPlayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chainTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const effectiveStageItems = useMemo(() => {
+    const base = theaterState.virtualOnly
+      ? sceneItems.filter((i) => i.layer !== "CHARACTER" && i.layer !== "MOUNT")
+      : sceneItems;
+    const vList = (theaterState.virtualActors || []).map((va) =>
+      virtualActorToStageItem(va, sceneDpi)
+    );
+    if (vList.length === 0) return base;
+    return [...base, ...vList];
+  }, [sceneItems, theaterState.virtualOnly, theaterState.virtualActors, sceneDpi]);
+
   useEffect(() => { stateRef.current = theaterState; }, [theaterState]);
   useEffect(() => { roleRef.current = role; }, [role]);
-  useEffect(() => { sceneItemsRef.current = sceneItems; }, [sceneItems]);
+  useEffect(() => { realSceneItemsRef.current = sceneItems; }, [sceneItems]);
+  useEffect(() => { sceneItemsRef.current = effectiveStageItems; }, [effectiveStageItems]);
   useEffect(() => { pendingPositionsRef.current = pendingPositions; }, [pendingPositions]);
   useEffect(() => { selectedTokenIdRef.current = selectedTokenId; }, [selectedTokenId]);
   useEffect(() => { inspectorTabRef.current = inspectorTab; }, [inspectorTab]);
@@ -795,6 +880,8 @@ export function MapTheaterModal() {
     beatEffectTimersRef.current = [];
   }, []);
 
+  const cacheSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const updateTheaterState = useCallback(
     (
       updater: (prev: MapTheaterState) => MapTheaterState,
@@ -803,16 +890,23 @@ export function MapTheaterModal() {
     ) => {
       setTheaterState((prev) => {
         const next: MapTheaterState = { ...updater(prev), updatedAt: Date.now() };
-        saveMapTheaterCache(next);
+        if (cacheSaveTimerRef.current) clearTimeout(cacheSaveTimerRef.current);
+        cacheSaveTimerRef.current = setTimeout(() => {
+          saveMapTheaterCache(next);
+          cacheSaveTimerRef.current = null;
+        }, 800);
 
         if (roleRef.current === "GM" && isLiveRef.current) {
           const push = () => {
-            sendSlideshowBroadcast({
-              type: "MAP_THEATER_SYNC",
-              state: next,
-              triggerTransition,
-              targetPlayerIds: targetsRef.current,
-            }).catch(() => {});
+            sendSlideshowBroadcast(
+              {
+                type: "MAP_THEATER_SYNC",
+                state: next,
+                triggerTransition,
+                targetPlayerIds: targetsRef.current,
+              },
+              "REMOTE"
+            ).catch(() => {});
           };
           if (immediate) {
             if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
@@ -895,8 +989,31 @@ export function MapTheaterModal() {
     }, 1050);
   }, []);
 
+  const clearLocalTokenBubbles = useCallback(() => {
+    Object.values(bubbleTimersRef.current).forEach(clearTimeout);
+    bubbleTimersRef.current = {};
+    setTokenBubbles({});
+  }, []);
+
+  const clearLocalRevealRings = useCallback(() => {
+    Object.values(revealTimersRef.current).forEach(clearTimeout);
+    revealTimersRef.current = {};
+    setTokenReveals({});
+  }, []);
+
+  const clearLocalGlides = useCallback(() => {
+    Object.values(glideCleanupTimersRef.current).forEach(clearTimeout);
+    glideCleanupTimersRef.current = {};
+    setActiveGlides({});
+  }, []);
+
   const startLocalGlides = useCallback((glides: ActiveTokenGlide[], keepEndPending: boolean) => {
-    if (glides.length === 0) return;
+    Object.values(glideCleanupTimersRef.current).forEach(clearTimeout);
+    glideCleanupTimersRef.current = {};
+    if (glides.length === 0) {
+      setActiveGlides({});
+      return;
+    }
     const nowPerf = performance.now();
     const nowEpoch = Date.now();
     const mapped: Record<string, ActiveTokenGlide> = {};
@@ -907,9 +1024,6 @@ export function MapTheaterModal() {
       mapped[g.tokenId] = { ...g, startTime: nowPerf };
       if (keepEndPending) {
         endPending[g.tokenId] = { x: g.toX, y: g.toY, ts: nowEpoch + totalSpanMs };
-      }
-      if (glideCleanupTimersRef.current[g.tokenId]) {
-        clearTimeout(glideCleanupTimersRef.current[g.tokenId]);
       }
       glideCleanupTimersRef.current[g.tokenId] = setTimeout(() => {
         setActiveGlides((prev) => {
@@ -923,7 +1037,7 @@ export function MapTheaterModal() {
     if (keepEndPending) {
       setPendingPositions((prev) => ({ ...prev, ...endPending }));
     }
-    setActiveGlides((prev) => ({ ...prev, ...mapped }));
+    setActiveGlides(mapped);
   }, []);
 
   const handleClearGhostsAndReset = () => {
@@ -954,7 +1068,7 @@ export function MapTheaterModal() {
     const nextPending: Record<string, { x: number; y: number; ts: number }> = {};
     const now = Date.now();
 
-    for (const item of sceneItemsRef.current) {
+    for (const item of realSceneItemsRef.current) {
       const orig = snapMap.get(item.id);
       if (!orig) continue;
       const moved = Math.hypot(item.position.x - orig.x, item.position.y - orig.y) > 1.5;
@@ -987,7 +1101,7 @@ export function MapTheaterModal() {
   // Refresh the baseline snapshot to the current scene token positions and visibility
   const handleCaptureInitialSnapshot = () => {
     playClickSound();
-    initialSnapshotRef.current = sceneItemsRef.current
+    initialSnapshotRef.current = realSceneItemsRef.current
       .filter((it) => it.layer === "CHARACTER" || it.layer === "MOUNT" || it.layer === "PROP")
       .map((it) => ({
         id: it.id,
@@ -1078,6 +1192,7 @@ export function MapTheaterModal() {
         items,
         loadedScripts,
         loadedCustomPresets,
+        loadedActorLibrary,
         roomMeta,
       ] = await Promise.all([
         OBR.player.getRole(),
@@ -1087,12 +1202,15 @@ export function MapTheaterModal() {
         OBR.scene.items.getItems(),
         loadMapScriptsFromIDB(),
         loadCustomMapPresetsFromIDB(),
+        loadMapActorLibraryFromIDB(),
         OBR.room.getMetadata(),
       ]);
       if (!mounted) return;
+      currentPlayerIdRef.current = pid;
       setRole(r);
       setPartyPlayers(players);
       setSceneDpi(dpi || 150);
+      setActorLibrary(loadedActorLibrary);
 
       const visualImages = filterVisualImages(items);
       setSceneItems(visualImages);
@@ -1181,10 +1299,13 @@ export function MapTheaterModal() {
           }
         }
       } else {
-        sendSlideshowBroadcast({
-          type: "MAP_THEATER_REQUEST_STATE",
-          requesterId: pid,
-        }).catch(() => {});
+        sendSlideshowBroadcast(
+          {
+            type: "MAP_THEATER_REQUEST_STATE",
+            requesterId: pid,
+          },
+          "REMOTE"
+        ).catch(() => {});
       }
     };
     boot();
@@ -1196,10 +1317,39 @@ export function MapTheaterModal() {
       else setPausedPlayerIds([]);
     });
 
+    let lastVisualSig = "";
+    let lastEmbersSig = "";
+    const computeVisualSig = (list: ObrImage[]) =>
+      list
+        .map(
+          (i) =>
+            `${i.id}:${Math.round(i.position.x)},${Math.round(i.position.y)},${Math.round(
+              i.rotation || 0
+            )},${(i.scale?.x ?? 1).toFixed(2)},${(i.scale?.y ?? 1).toFixed(2)},${
+              i.visible ? 1 : 0
+            },${i.layer},${i.zIndex || 0},${i.image.url},${(i as any).text?.plainText || i.name || ""}`
+        )
+        .join("|");
+
     const unsubScene = OBR.scene.items.onChange((items) => {
-      setSceneEmbersItems(items.filter(isEmbersVisualItem));
+      const nextEmbers = items.filter(isEmbersVisualItem);
+      const embersSig =
+        nextEmbers.length === 0
+          ? ""
+          : nextEmbers
+              .map((i) => `${i.id}:${Math.round(i.position.x)},${Math.round(i.position.y)},${i.visible ? 1 : 0}`)
+              .join("|");
+      if (embersSig !== lastEmbersSig) {
+        lastEmbersSig = embersSig;
+        setSceneEmbersItems(nextEmbers);
+      }
+
       const nextVisual = filterVisualImages(items);
-      setSceneItems(nextVisual);
+      const visualSig = computeVisualSig(nextVisual);
+      if (visualSig !== lastVisualSig) {
+        lastVisualSig = visualSig;
+        setSceneItems(nextVisual);
+      }
 
       setPendingPositions((prev) => {
         const keys = Object.keys(prev);
@@ -1225,31 +1375,44 @@ export function MapTheaterModal() {
       enqueueEmbersSpawn(packet, true);
     });
 
+    const isAddressedToMe = (targetIds?: string[]) => {
+      if (!Array.isArray(targetIds) || targetIds.length === 0 || targetIds.includes("ALL")) {
+        return true;
+      }
+      return Boolean(currentPlayerIdRef.current && targetIds.includes(currentPlayerIdRef.current));
+    };
+
     const unsubBroadcast = subscribeSlideshowBroadcast((payload) => {
       if (!payload || !payload.type) return;
 
       if (payload.type === "MAP_THEATER_REQUEST_STATE") {
-        OBR.player.getRole().then((currentRole) => {
-          if (currentRole !== "GM" || !isLiveRef.current) return;
-          sendSlideshowBroadcast({
+        if (roleRef.current !== "GM" || !isLiveRef.current) return;
+        sendSlideshowBroadcast(
+          {
             type: "MAP_THEATER_SYNC",
             state: stateRef.current,
             targetPlayerIds: payload.requesterId ? [payload.requesterId] : targetsRef.current,
-          }).catch(() => {});
-        });
+          },
+          "REMOTE"
+        ).catch(() => {});
         return;
       }
 
+      // All director->player events only apply to non-GM recipients targeted by the broadcast
+      if (roleRef.current === "GM") return;
+      if (!isAddressedToMe(payload.targetPlayerIds)) return;
+
       if (payload.type === "MAP_THEATER_SYNC" && payload.state) {
-        OBR.player.getRole().then((currentRole) => {
-          if (currentRole === "GM") return;
-          const incoming = { ...DEFAULT_MAP_STATE, ...(payload.state as MapTheaterState) };
+        const incoming = { ...DEFAULT_MAP_STATE, ...(payload.state as MapTheaterState) };
+        if (cacheSaveTimerRef.current) clearTimeout(cacheSaveTimerRef.current);
+        cacheSaveTimerRef.current = setTimeout(() => {
           saveMapTheaterCache(incoming);
-          setTheaterState(incoming);
-          if (payload.triggerTransition && incoming.transition && incoming.transition !== "none") {
-            setTransitionKey((k) => k + 1);
-          }
-        });
+          cacheSaveTimerRef.current = null;
+        }, 800);
+        setTheaterState(incoming);
+        if (payload.triggerTransition && incoming.transition && incoming.transition !== "none") {
+          setTransitionKey((k) => k + 1);
+        }
       } else if (payload.type === "MAP_THEATER_IMPACT" && payload.impact) {
         setImpactEvent({ kind: payload.impact as SlideImpact, key: Date.now() });
       } else if (payload.type === "MAP_THEATER_EMBERS_SPAWN" && payload.spawn) {
@@ -1267,14 +1430,16 @@ export function MapTheaterModal() {
         const now = Date.now();
         if (Array.isArray(payload.glides) && payload.glides.length > 0) {
           startLocalGlides(payload.glides as ActiveTokenGlide[], true);
+        } else {
+          clearLocalGlides();
         }
+        clearLocalTokenBubbles();
+        clearLocalRevealRings();
+        const nextActions: Record<string, { action: TokenCutsceneAction; key: number }> = {};
         if (Array.isArray(payload.cues)) {
           for (const cue of payload.cues as MapBeatTokenCue[]) {
             if (cue.action && cue.action !== "none") {
-              setTokenActions((prev) => ({
-                ...prev,
-                [cue.tokenId]: { action: cue.action!, key: now + Math.random() },
-              }));
+              nextActions[cue.tokenId] = { action: cue.action, key: now + Math.random() };
             }
             if (cue.bubble && cue.bubble !== "none") {
               setLocalTokenBubble(cue.tokenId, cue.bubble);
@@ -1284,21 +1449,21 @@ export function MapTheaterModal() {
             }
           }
         }
+        // Unconditionally replace actions so previous beat's actions never leak into this beat
+        setTokenActions(nextActions);
         if (payload.impact && payload.impact !== "none") {
           setImpactEvent({ kind: payload.impact as SlideImpact, key: Date.now() });
         }
       } else if (payload.type === "MAP_THEATER_TOKEN_MOVE" && payload.tokenId) {
-        setPendingPositions((prev) => ({
-          ...prev,
-          [payload.tokenId]: { x: Number(payload.x), y: Number(payload.y), ts: Date.now() },
-        }));
+        // Zero React re-render: write directly into 60 FPS RAF interpolation target ref
+        remoteTokenTargetsRef.current[payload.tokenId] = {
+          x: Number(payload.x),
+          y: Number(payload.y),
+          ts: performance.now(),
+        };
       } else if (payload.type === "MAP_THEATER_CLOSE") {
-        OBR.player.getRole().then((currentRole) => {
-          if (currentRole !== "GM") {
-            saveMapTheaterCache(null);
-            OBR.modal.close(MAP_THEATER_MODAL_ID).catch(() => {});
-          }
-        });
+        saveMapTheaterCache(null);
+        OBR.modal.close(MAP_THEATER_MODAL_ID).catch(() => {});
       }
     });
 
@@ -1315,7 +1480,16 @@ export function MapTheaterModal() {
       Object.values(revealTimersRef.current).forEach(clearTimeout);
       Object.values(glideCleanupTimersRef.current).forEach(clearTimeout);
     };
-  }, [cancelBeatTimers, enqueueEmbersSpawn, setLocalTokenBubble, startLocalGlides, triggerLocalRevealRing]);
+  }, [
+    cancelBeatTimers,
+    clearLocalGlides,
+    clearLocalRevealRings,
+    clearLocalTokenBubbles,
+    enqueueEmbersSpawn,
+    setLocalTokenBubble,
+    startLocalGlides,
+    triggerLocalRevealRing,
+  ]);
 
   // =========================================================================
   // BROADCAST & PER-PLAYER TEMPORARY RELEASE
@@ -1339,11 +1513,14 @@ export function MapTheaterModal() {
       pausedPlayerIds: [],
       updatedAt: Date.now(),
     });
-    await sendSlideshowBroadcast({
-      type: "MAP_THEATER_SYNC",
-      state: snapshot,
-      targetPlayerIds: targets,
-    });
+    await sendSlideshowBroadcast(
+      {
+        type: "MAP_THEATER_SYNC",
+        state: snapshot,
+        targetPlayerIds: targets,
+      },
+      "REMOTE"
+    );
     showToast("已開始鎖定廣播");
   };
 
@@ -1357,10 +1534,13 @@ export function MapTheaterModal() {
     saveMapTheaterGmResume(null);
     OBR.popover.close(THEATER_RETURN_BAR_ID).catch(() => {});
     await setLiveTheaterBeacon(null);
-    await sendSlideshowBroadcast({
-      type: "MAP_THEATER_CLOSE",
-      targetPlayerIds: targetsRef.current,
-    });
+    await sendSlideshowBroadcast(
+      {
+        type: "MAP_THEATER_CLOSE",
+        targetPlayerIds: targetsRef.current,
+      },
+      "REMOTE"
+    );
     if (closeSelf) OBR.modal.close(MAP_THEATER_MODAL_ID).catch(() => {});
   };
 
@@ -1444,21 +1624,35 @@ export function MapTheaterModal() {
   }, [sceneEmbersItems]);
 
   const tokenBoundSpells = useMemo(() => {
-    if (!embersCatalog || !selectedTokenId) return [];
-    const currentTok = sceneItems.find((i) => i.id === selectedTokenId) || null;
+    if (role !== "GM" || !embersCatalog || !selectedTokenId) return [];
+    const currentTok = effectiveStageItems.find((i) => i.id === selectedTokenId) || null;
     return extractTokenEmbersSpells(currentTok, embersCatalog.allSpells);
-  }, [embersCatalog, sceneItems, selectedTokenId]);
+  }, [role, embersCatalog, effectiveStageItems, selectedTokenId]);
 
   const filteredAllEmbersSpells = useMemo(() => {
-    if (!embersCatalog) return [];
+    if (role !== "GM" || !embersCatalog) return [];
     const kw = spellSearch.trim().toLowerCase();
     if (!kw) return embersCatalog.allSpells;
     return embersCatalog.allSpells.filter(
       (sp) => sp.name.toLowerCase().includes(kw) || sp.baseSpellId.toLowerCase().includes(kw)
     );
-  }, [embersCatalog, spellSearch]);
+  }, [role, embersCatalog, spellSearch]);
 
   const resolveSpellTargetObject = (choice: string) => {
+    if (choice === "__CUSTOM_SRC__" && customSpellSourcePos) {
+      return {
+        position: { x: customSpellSourcePos.x, y: customSpellSourcePos.y },
+        size: 1,
+        count: 1,
+      };
+    }
+    if (choice === "__CUSTOM_DST__" && customSpellTargetPos) {
+      return {
+        position: { x: customSpellTargetPos.x, y: customSpellTargetPos.y },
+        size: 1,
+        count: 1,
+      };
+    }
     if (choice === "__CENTER__") {
       return {
         position: { x: stateRef.current.camera.x, y: stateRef.current.camera.y },
@@ -1473,13 +1667,13 @@ export function MapTheaterModal() {
         ? prevSelectedTokenId
         : choice;
     if (targetId) {
-      const item = sceneItems.find((i) => i.id === targetId);
+      const item = effectiveStageItems.find((i) => i.id === targetId);
       if (item) {
         const pos = pendingPositions[item.id] || item.position;
         const met = getTokenWorldMetrics(item, pos, sceneDpi);
         const gridScale = Math.max(1, Math.round((met.visualWidth / (sceneDpi || 150)) * 10) / 10);
         return {
-          id: item.id,
+          ...(isVirtualActorId(item.id) ? {} : { id: item.id }),
           position: { x: Math.round(met.centerX), y: Math.round(met.centerY) },
           size: gridScale,
           count: 1,
@@ -1491,6 +1685,211 @@ export function MapTheaterModal() {
       size: 1,
       count: 1,
     };
+  };
+
+  const handlePickSpellStagePoint = useCallback(
+    (wx: number, wy: number) => {
+      playClickSound();
+      if (pickSpellPointMode === "source") {
+        setCustomSpellSourcePos({ x: wx, y: wy });
+        setSpellSourceChoice("__CUSTOM_SRC__");
+        showToast(`已指定施法起點 (${wx}, ${wy})`);
+      } else if (pickSpellPointMode === "target") {
+        setCustomSpellTargetPos({ x: wx, y: wy });
+        setSpellTargetChoice("__CUSTOM_DST__");
+        showToast(`已指定施法目標 (${wx}, ${wy})`);
+      }
+      setPickSpellPointMode(null);
+    },
+    [pickSpellPointMode, showToast]
+  );
+
+  // Memoize spell markers so React.memo(MapCutsceneStage) skips redundant re-renders
+  const memoSpellPointMarkers = useMemo(
+    () => ({
+      source: spellSourceChoice === "__CUSTOM_SRC__" ? customSpellSourcePos : null,
+      target: spellTargetChoice === "__CUSTOM_DST__" ? customSpellTargetPos : null,
+    }),
+    [spellSourceChoice, customSpellSourcePos, spellTargetChoice, customSpellTargetPos]
+  );
+
+  // Auto-cancel stage point picking when switching tabs/modes or pressing Escape
+  useEffect(() => {
+    setPickSpellPointMode(null);
+  }, [inspectorTab, studioMode]);
+
+  useEffect(() => {
+    if (!pickSpellPointMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPickSpellPointMode(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pickSpellPointMode]);
+
+  // Script-mode reusable Actor Library & Virtual Stage Actors (never alters real scene tokens)
+  const handleSpawnVirtualActor = useCallback(
+    (entry: TheaterActorLibraryEntry) => {
+      playClickSound();
+      const cam = stateRef.current.camera;
+      const existingCount = (stateRef.current.virtualActors || []).length;
+      const jitter = (existingCount % 5) * 32 - 64;
+      const newVirt: TheaterVirtualActor = {
+        id: `virt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        libraryId: entry.id,
+        name: entry.name,
+        imageUrl: entry.imageUrl,
+        x: Math.round(cam.x + jitter),
+        y: Math.round(cam.y + (existingCount % 3) * 24 - 24),
+        width: entry.width || sceneDpiRef.current || 150,
+        height: entry.height || sceneDpiRef.current || 150,
+        rotation: 0,
+        visible: true,
+      };
+      updateTheaterState(
+        (prev) => ({
+          ...prev,
+          virtualActors: [...(prev.virtualActors || []), newVirt],
+        }),
+        true
+      );
+      setSelectedTokenId(newVirt.id);
+      setSpeakerDraft(newVirt.name);
+      showToast(`已將「${newVirt.name}」放上排練舞台`);
+    },
+    [updateTheaterState, showToast]
+  );
+
+  const handleRemoveVirtualActor = useCallback(
+    (virtId: string) => {
+      playClickSound();
+      updateTheaterState(
+        (prev) => ({
+          ...prev,
+          virtualActors: (prev.virtualActors || []).filter((v) => v.id !== virtId),
+        }),
+        true
+      );
+      setDraftCues((prev) => {
+        if (!prev[virtId]) return prev;
+        const copy = { ...prev };
+        delete copy[virtId];
+        return copy;
+      });
+      if (selectedTokenIdRef.current === virtId) {
+        setSelectedTokenId(null);
+      }
+    },
+    [updateTheaterState]
+  );
+
+  const handleImportSceneActorsToLibrary = () => {
+    playClickSound();
+    const chars = realSceneItemsRef.current.filter(
+      (i) => i.layer === "CHARACTER" || i.layer === "MOUNT"
+    );
+    if (chars.length === 0) {
+      showToast("目前場景沒有可匯入的角色棋子");
+      return;
+    }
+    const existingUrls = new Set(actorLibrary.map((a) => a.imageUrl));
+    const additions: TheaterActorLibraryEntry[] = [];
+    for (const c of chars) {
+      if (!c.image?.url || existingUrls.has(c.image.url)) continue;
+      existingUrls.add(c.image.url);
+      const met = getTokenWorldMetrics(c, c.position, sceneDpiRef.current);
+      additions.push({
+        id: `lib_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        name: ((c as any).text?.plainText || c.name || "角色").trim(),
+        imageUrl: c.image.url,
+        width: Math.max(48, Math.round(met.worldW * Math.abs(c.scale?.x ?? 1))),
+        height: Math.max(48, Math.round(met.worldH * Math.abs(c.scale?.y ?? 1))),
+        dpi: sceneDpiRef.current,
+      });
+    }
+    if (additions.length === 0) {
+      showToast("場景角色皆已收錄於檔案庫");
+      return;
+    }
+    const next = [...additions, ...actorLibrary];
+    setActorLibrary(next);
+    saveMapActorLibraryToIDB(next);
+    showToast(`已從場景匯入 ${additions.length} 位角色至檔案庫`);
+  };
+
+  const handlePickAssetsForLibrary = async () => {
+    playClickSound();
+    try {
+      const downloads = await OBR.assets.downloadImages(true, "", "CHARACTER");
+      if (!downloads || downloads.length === 0) return;
+      const dpi = sceneDpiRef.current || 150;
+      const existingUrls = new Set(actorLibrary.map((a) => a.imageUrl));
+      const newEntries: TheaterActorLibraryEntry[] = [];
+      const toSpawn: TheaterActorLibraryEntry[] = [];
+
+      for (const dl of downloads) {
+        if (!dl.image?.url) continue;
+        const itemDpi = dl.grid?.dpi || dpi;
+        const worldW = Math.max(48, Math.round((dl.image.width / itemDpi) * dpi * Math.abs(dl.scale?.x ?? 1)));
+        const worldH = Math.max(48, Math.round((dl.image.height / itemDpi) * dpi * Math.abs(dl.scale?.y ?? 1)));
+        const entry: TheaterActorLibraryEntry = {
+          id: `lib_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+          name: (dl.text?.plainText || dl.name || "角色").trim(),
+          imageUrl: dl.image.url,
+          width: worldW,
+          height: worldH,
+          dpi,
+        };
+        toSpawn.push(entry);
+        if (!existingUrls.has(dl.image.url)) {
+          existingUrls.add(dl.image.url);
+          newEntries.push(entry);
+        }
+      }
+
+      if (newEntries.length > 0) {
+        const nextLib = [...newEntries, ...actorLibrary];
+        setActorLibrary(nextLib);
+        saveMapActorLibraryToIDB(nextLib);
+      }
+      if (toSpawn.length > 0) {
+        const cam = stateRef.current.camera;
+        const baseCount = (stateRef.current.virtualActors || []).length;
+        const spawned: TheaterVirtualActor[] = toSpawn.map((entry, idx) => ({
+          id: `virt_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+          libraryId: entry.id,
+          name: entry.name,
+          imageUrl: entry.imageUrl,
+          x: Math.round(cam.x + ((baseCount + idx) % 5) * 44 - 88),
+          y: Math.round(cam.y + Math.floor((baseCount + idx) / 5) * 44),
+          width: entry.width,
+          height: entry.height,
+          rotation: 0,
+          visible: true,
+        }));
+        updateTheaterState(
+          (prev) => ({
+            ...prev,
+            virtualActors: [...(prev.virtualActors || []), ...spawned],
+          }),
+          true
+        );
+        setSelectedTokenId(spawned[0].id);
+        setSpeakerDraft(spawned[0].name);
+        showToast(`已從圖庫加入 ${spawned.length} 位虛擬角色`);
+      }
+    } catch {
+      showToast("未選取圖庫圖片");
+    }
+  };
+
+  const handleDeleteLibraryActor = (entryId: string) => {
+    playClickSound();
+    const next = actorLibrary.filter((a) => a.id !== entryId);
+    setActorLibrary(next);
+    saveMapActorLibraryToIDB(next);
   };
 
   const handleCastEmbersEntry = async (entry: EmbersBridgeSpellEntry) => {
@@ -1556,11 +1955,14 @@ export function MapTheaterModal() {
 
   const handleCameraStream = useCallback((cam: { x: number; y: number; viewWidth: number }) => {
     if (roleRef.current !== "GM" || !isLiveRef.current) return;
-    sendSlideshowBroadcast({
-      type: "MAP_THEATER_SYNC",
-      state: { ...stateRef.current, camera: cam, cameraDurationSec: 0.14, updatedAt: Date.now() },
-      targetPlayerIds: targetsRef.current,
-    }).catch(() => {});
+    sendSlideshowBroadcast(
+      {
+        type: "MAP_THEATER_SYNC",
+        state: { ...stateRef.current, camera: cam, cameraDurationSec: 0.14, updatedAt: Date.now() },
+        targetPlayerIds: targetsRef.current,
+      },
+      "REMOTE"
+    ).catch(() => {});
   }, []);
   // Automatically release camera follow tracking when DM pans manually
   const handlePanCancelFollow = useCallback(() => {
@@ -1599,7 +2001,7 @@ export function MapTheaterModal() {
 
   const handleResetFocus = () => {
     playClickSound();
-    const cam = computeSmartDefaultCamera(sceneItems, sceneDpi);
+    const cam = computeSmartDefaultCamera(effectiveStageItems, sceneDpi);
     dispatchCamera(cam, 550, {
       cameraMode: "free",
       spotlightTokenId: undefined,
@@ -1625,8 +2027,8 @@ export function MapTheaterModal() {
         y: Math.round(pos.y),
         visible: item.visible,
         delaySec: 0,
-        action: tokenActionsRef.current[tokenId]?.action || "none",
-        bubble: tokenBubblesRef.current[tokenId]?.bubble || "none",
+        action: "none",
+        bubble: "none",
         revealStyle: revealStyleRef.current,
         moveStyle: "normal",
         pathCurve: "straight",
@@ -1649,32 +2051,65 @@ export function MapTheaterModal() {
     async (tokenId: string, x: number, y: number, done: boolean) => {
       if (!done) {
         if (isLiveRef.current) {
-          sendSlideshowBroadcast({
-            type: "MAP_THEATER_TOKEN_MOVE",
-            tokenId,
-            x,
-            y,
-            targetPlayerIds: targetsRef.current,
-          }).catch(() => {});
+          sendSlideshowBroadcast(
+            {
+              type: "MAP_THEATER_TOKEN_MOVE",
+              tokenId,
+              x,
+              y,
+              targetPlayerIds: targetsRef.current,
+            },
+            "REMOTE"
+          ).catch(() => {});
         }
+        return;
+      }
+
+      if (isVirtualActorId(tokenId)) {
+        const rx = Math.round(x);
+        const ry = Math.round(y);
+        if (isLiveRef.current) {
+          sendSlideshowBroadcast(
+            {
+              type: "MAP_THEATER_TOKEN_MOVE",
+              tokenId,
+              x: rx,
+              y: ry,
+              targetPlayerIds: targetsRef.current,
+            },
+            "REMOTE"
+          ).catch(() => {});
+        }
+        updateTheaterState(
+          (prev) => ({
+            ...prev,
+            virtualActors: (prev.virtualActors || []).map((va) =>
+              va.id === tokenId ? { ...va, x: rx, y: ry } : va
+            ),
+          }),
+          true
+        );
         return;
       }
 
       setPendingPositions((prev) => ({ ...prev, [tokenId]: { x, y, ts: Date.now() } }));
       if (isLiveRef.current) {
-        sendSlideshowBroadcast({
-          type: "MAP_THEATER_TOKEN_MOVE",
-          tokenId,
-          x,
-          y,
-          targetPlayerIds: targetsRef.current,
-        }).catch(() => {});
+        sendSlideshowBroadcast(
+          {
+            type: "MAP_THEATER_TOKEN_MOVE",
+            tokenId,
+            x,
+            y,
+            targetPlayerIds: targetsRef.current,
+          },
+          "REMOTE"
+        ).catch(() => {});
       }
       await OBR.scene.items.updateItems([tokenId], (items) => {
         if (items.length > 0) items[0].position = { x, y };
       });
     },
-    []
+    [updateTheaterState]
   );
 
   const publishTokenSpeech = useCallback(
@@ -1767,7 +2202,7 @@ export function MapTheaterModal() {
     let maxSpanMs = Math.round((theaterState.cameraDurationSec ?? 0.9) * 1000);
 
     for (const cue of Object.values(draftCues)) {
-      const item = sceneItems.find((i) => i.id === cue.tokenId);
+      const item = effectiveStageItems.find((i) => i.id === cue.tokenId);
       if (!item) continue;
       const curPos = pendingPositions[item.id] || item.position;
       const fromX = typeof cue.fromX === "number" ? cue.fromX : curPos.x;
@@ -1794,9 +2229,10 @@ export function MapTheaterModal() {
       (theaterState.cameraDrift && theaterState.cameraDrift !== "none") ||
       Boolean(theaterState.followTokenId);
     const hasImpact = beatImpactDraft !== "none";
+    const hasSpells = beatSpellDrafts.length > 0;
 
-    if (glides.length === 0 && !hasMotion && !hasImpact) {
-      showToast("請先拉出走位落點、或設定運鏡與衝擊效果");
+    if (glides.length === 0 && !hasMotion && !hasImpact && !hasSpells) {
+      showToast("請先拉出走位落點、或設定運鏡、衝擊與法術效果");
       return;
     }
 
@@ -1817,6 +2253,20 @@ export function MapTheaterModal() {
         setImpactEvent({ kind: beatImpactDraft, key: Date.now() });
       }, impDelayMs);
       beatEffectTimersRef.current.push(t);
+    }
+
+    if (hasSpells) {
+      const spellDelayMs = Math.round(beatSpellDelayDraft * 1000);
+      const firePreviewSpells = () => {
+        for (const spCue of beatSpellDrafts) {
+          castEmbersSpell(spCue.spellId, spCue.targets, spCue.parameters).catch(() => {});
+        }
+      };
+      if (spellDelayMs <= 0) {
+        firePreviewSpells();
+      } else {
+        beatEffectTimersRef.current.push(setTimeout(firePreviewSpells, spellDelayMs));
+      }
     }
 
     showToast(
@@ -1840,7 +2290,7 @@ export function MapTheaterModal() {
           [tokenId]: { ...(prev.tokenVisuals?.[tokenId] || {}), ...patch },
         },
       }),
-      true
+      false
     );
   };
 
@@ -1849,11 +2299,14 @@ export function MapTheaterModal() {
     setImpactEvent({ kind, key: Date.now() });
     if (bindToBeat) setBeatImpactDraft(kind);
     if (role === "GM" && isLiveRef.current) {
-      sendSlideshowBroadcast({
-        type: "MAP_THEATER_IMPACT",
-        impact: kind,
-        targetPlayerIds: targetsRef.current,
-      }).catch(() => {});
+      sendSlideshowBroadcast(
+        {
+          type: "MAP_THEATER_IMPACT",
+          impact: kind,
+          targetPlayerIds: targetsRef.current,
+        },
+        "REMOTE"
+      ).catch(() => {});
     }
   };
 
@@ -1865,12 +2318,15 @@ export function MapTheaterModal() {
     }));
     updateDraftCue(tokenId, { action });
     if (role === "GM" && isLiveRef.current) {
-      sendSlideshowBroadcast({
-        type: "MAP_THEATER_TOKEN_ACTION",
-        tokenId,
-        action,
-        targetPlayerIds: targetsRef.current,
-      }).catch(() => {});
+      sendSlideshowBroadcast(
+        {
+          type: "MAP_THEATER_TOKEN_ACTION",
+          tokenId,
+          action,
+          targetPlayerIds: targetsRef.current,
+        },
+        "REMOTE"
+      ).catch(() => {});
     }
   };
 
@@ -1879,12 +2335,15 @@ export function MapTheaterModal() {
     setLocalTokenBubble(tokenId, bubble);
     updateDraftCue(tokenId, { bubble });
     if (role === "GM" && isLiveRef.current) {
-      sendSlideshowBroadcast({
-        type: "MAP_THEATER_TOKEN_BUBBLE",
-        tokenId,
-        bubble,
-        targetPlayerIds: targetsRef.current,
-      }).catch(() => {});
+      sendSlideshowBroadcast(
+        {
+          type: "MAP_THEATER_TOKEN_BUBBLE",
+          tokenId,
+          bubble,
+          targetPlayerIds: targetsRef.current,
+        },
+        "REMOTE"
+      ).catch(() => {});
     }
   };
 
@@ -1893,20 +2352,35 @@ export function MapTheaterModal() {
     playClickSound();
     const nextVisible = !token.visible;
     updateDraftCue(token.id, { visible: nextVisible, revealStyle: revealStyleDraft });
-    await OBR.scene.items.updateItems([token.id], (items) => {
-      if (items.length > 0) items[0].visible = nextVisible;
-    });
+    if (isVirtualActorId(token.id)) {
+      updateTheaterState(
+        (prev) => ({
+          ...prev,
+          virtualActors: (prev.virtualActors || []).map((va) =>
+            va.id === token.id ? { ...va, visible: nextVisible } : va
+          ),
+        }),
+        true
+      );
+    } else {
+      await OBR.scene.items.updateItems([token.id], (items) => {
+        if (items.length > 0) items[0].visible = nextVisible;
+      });
+    }
     if (nextVisible) {
       handleTriggerTokenAction(token.id, "appear");
       if (revealStyleDraft !== "none") {
         triggerLocalRevealRing(token.id, revealStyleDraft);
         if (isLiveRef.current) {
-          sendSlideshowBroadcast({
-            type: "MAP_THEATER_TOKEN_REVEAL",
-            tokenId: token.id,
-            style: revealStyleDraft,
-            targetPlayerIds: targetsRef.current,
-          }).catch(() => {});
+          sendSlideshowBroadcast(
+            {
+              type: "MAP_THEATER_TOKEN_REVEAL",
+              tokenId: token.id,
+              style: revealStyleDraft,
+              targetPlayerIds: targetsRef.current,
+            },
+            "REMOTE"
+          ).catch(() => {});
         }
         if (revealStyleDraft === "thunder") handleTriggerImpact("lightning");
         else if (revealStyleDraft === "flame") handleTriggerImpact("fireWave");
@@ -1918,7 +2392,7 @@ export function MapTheaterModal() {
 
   const applyCameraModePreset = (mode: MapCameraMode, focusToken?: ObrImage | null) => {
     playClickSound();
-    const target = focusToken || sceneItems.find((i) => i.id === selectedTokenId) || null;
+    const target = focusToken || effectiveStageItems.find((i) => i.id === selectedTokenId) || null;
     const durMs = Math.round((theaterState.cameraDurationSec ?? 0.9) * 1000);
 
     if (mode === "closeup" && target) {
@@ -1937,7 +2411,7 @@ export function MapTheaterModal() {
     }
 
     if (mode === "versus" && target) {
-      const charList = sceneItems.filter(
+      const charList = effectiveStageItems.filter(
         (i) => (i.layer === "CHARACTER" || i.layer === "MOUNT") && i.id !== target.id && i.visible
       );
       let other = prevSelectedTokenId ? charList.find((c) => c.id === prevSelectedTokenId) : null;
@@ -2195,7 +2669,7 @@ export function MapTheaterModal() {
       (lastRecordedBeat?.tokenCues || []).map((c) => [c.tokenId, c])
     );
 
-    const cues: MapBeatTokenCue[] = sceneItems
+    const cues: MapBeatTokenCue[] = effectiveStageItems
       .filter((it) => it.layer === "CHARACTER" || it.layer === "MOUNT" || it.layer === "PROP")
       .map((it) => {
         const draft = draftCues[it.id];
@@ -2234,8 +2708,8 @@ export function MapTheaterModal() {
           y: targetY,
           visible: draft ? draft.visible : it.visible,
           delaySec: draft?.delaySec ?? 0,
-          action: draft?.action || tokenActionsRef.current[it.id]?.action || "none",
-          bubble: draft?.bubble || tokenBubblesRef.current[it.id]?.bubble || "none",
+          action: draft?.action || "none",
+          bubble: draft?.bubble || "none",
           revealStyle: draft?.revealStyle || revealStyleDraft,
           moveStyle: draft?.moveStyle || "normal",
           pathCurve: draft?.pathCurve || "straight",
@@ -2285,6 +2759,18 @@ export function MapTheaterModal() {
       frameOverlay: curState.frameOverlay,
       impact: beatImpactDraft,
       tokenCues: cues,
+      virtualActors:
+        curState.virtualActors && curState.virtualActors.length > 0
+          ? curState.virtualActors.map((va) => {
+              const matchingCue = cues.find((c) => c.tokenId === va.id);
+              return {
+                ...va,
+                x: matchingCue ? matchingCue.x : va.x,
+                y: matchingCue ? matchingCue.y : va.y,
+                visible: matchingCue ? matchingCue.visible : va.visible,
+              };
+            })
+          : undefined,
       spellCues: beatSpellDrafts.length > 0 ? [...beatSpellDrafts] : undefined,
     };
   };
@@ -2316,27 +2802,45 @@ export function MapTheaterModal() {
     setActiveBeatIdx(targetScript.beats.length);
 
     // Move changed tokens to the newly recorded end positions so the next beat stages cleanly from there
-    const changedIds: string[] = [];
+    const changedRealIds: string[] = [];
     const cueMap = new Map<string, MapBeatTokenCue>();
     const nextPending: Record<string, { x: number; y: number; ts: number }> = {};
+    const virtualEndUpdates = new Map<string, { x: number; y: number; visible: boolean }>();
     const now = Date.now();
 
     for (const cue of newBeat.tokenCues) {
-      const existing = sceneItems.find((i) => i.id === cue.tokenId);
+      const existing = effectiveStageItems.find((i) => i.id === cue.tokenId);
       if (!existing) continue;
       const moved = Math.hypot(cue.x - existing.position.x, cue.y - existing.position.y) > 1.5;
       const visDiff = existing.visible !== cue.visible;
       if (moved || visDiff) {
-        changedIds.push(cue.tokenId);
-        cueMap.set(cue.tokenId, cue);
-        nextPending[cue.tokenId] = { x: cue.x, y: cue.y, ts: now };
+        if (isVirtualActorId(cue.tokenId)) {
+          virtualEndUpdates.set(cue.tokenId, { x: cue.x, y: cue.y, visible: cue.visible });
+        } else {
+          changedRealIds.push(cue.tokenId);
+          cueMap.set(cue.tokenId, cue);
+          nextPending[cue.tokenId] = { x: cue.x, y: cue.y, ts: now };
+        }
       }
     }
 
-    if (changedIds.length > 0) {
+    if (virtualEndUpdates.size > 0) {
+      updateTheaterState(
+        (prev) => ({
+          ...prev,
+          virtualActors: (prev.virtualActors || []).map((va) => {
+            const upd = virtualEndUpdates.get(va.id);
+            return upd ? { ...va, x: upd.x, y: upd.y, visible: upd.visible } : va;
+          }),
+        }),
+        true
+      );
+    }
+
+    if (changedRealIds.length > 0) {
       setPendingPositions((prev) => ({ ...prev, ...nextPending }));
       OBR.scene.items
-        .updateItems(changedIds, (items) => {
+        .updateItems(changedRealIds, (items) => {
           for (const item of items) {
             const c = cueMap.get(item.id);
             if (!c) continue;
@@ -2347,10 +2851,21 @@ export function MapTheaterModal() {
         .catch(() => {});
     }
 
-    // Keep the newly recorded beat's paths visible on stage
+    // Reset one-shot per-beat actions/bubbles so recording the next beat starts clean
     const nextDrafts: Record<string, MapBeatTokenCue> = {};
-    for (const cue of newBeat.tokenCues) nextDrafts[cue.tokenId] = { ...cue };
+    for (const cue of newBeat.tokenCues) {
+      nextDrafts[cue.tokenId] = {
+        ...cue,
+        fromX: cue.x,
+        fromY: cue.y,
+        delaySec: 0,
+        action: "none",
+        bubble: "none",
+      };
+    }
     setDraftCues(nextDrafts);
+    setTokenActions({});
+    clearLocalTokenBubbles();
     setBeatImpactDraft("none");
     setBeatSpellDrafts([]);
     setBeatSpellDelayDraft(0);
@@ -2405,6 +2920,7 @@ export function MapTheaterModal() {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
       camera: { ...source.camera },
       tokenCues: source.tokenCues.map((c) => ({ ...c })),
+      virtualActors: source.virtualActors ? source.virtualActors.map((v) => ({ ...v })) : undefined,
       spellCues: source.spellCues
         ? source.spellCues.map((s) => ({
             ...s,
@@ -2438,26 +2954,28 @@ export function MapTheaterModal() {
     setActiveBeatIdx(beatIdx);
     setInlinePrompt(null);
 
-    // Load this beat's own independent cues into draftCues so its path stays visible while inspecting
+    // Defer non-stage inspector form draft updates so the Canvas transition & glide paint immediately on frame 0
     const loadedDrafts: Record<string, MapBeatTokenCue> = {};
     for (const cue of beat.tokenCues) loadedDrafts[cue.tokenId] = { ...cue };
-    setDraftCues(loadedDrafts);
-
-    setSpeakerDraft(beat.speakerName || "");
-    setCaptionDraft(beat.caption || "");
-    setLocationTitleDraft(beat.locationTitle || "");
-    setLocationSubDraft(beat.locationSubtitle || "");
-    setSpeechModeDraft(beat.speechMode || "bubble");
-    setBeatImpactDraft(beat.impact || "none");
-    setBeatSpellDrafts(beat.spellCues ? [...beat.spellCues] : []);
-    setBeatSpellDelayDraft(beat.spellDelaySec || 0);
-    setBeatImpactDelayDraft(beat.impactDelaySec || 0);
+    startTransition(() => {
+      setDraftCues(loadedDrafts);
+      setSpeakerDraft(beat.speakerName || "");
+      setCaptionDraft(beat.caption || "");
+      setLocationTitleDraft(beat.locationTitle || "");
+      setLocationSubDraft(beat.locationSubtitle || "");
+      setSpeechModeDraft(beat.speechMode || "bubble");
+      setBeatImpactDraft(beat.impact || "none");
+      setBeatSpellDrafts(beat.spellCues ? [...beat.spellCues] : []);
+      setBeatSpellDelayDraft(beat.spellDelaySec || 0);
+      setBeatImpactDelayDraft(beat.impactDelaySec || 0);
+    });
 
     const nowEpoch = Date.now();
     const nowPerf = performance.now();
     const glidesToRun: ActiveTokenGlide[] = [];
     const liveCues: MapBeatTokenCue[] = [];
-    const changedIds: string[] = [];
+    const changedRealIds: string[] = [];
+    const changedVisRealIds: string[] = [];
     const changedCueMap = new Map<string, MapBeatTokenCue>();
     const snapPending: Record<string, { x: number; y: number; ts: number }> = {};
     const nextTokenVisuals: Record<
@@ -2465,10 +2983,33 @@ export function MapTheaterModal() {
       { scaleMult?: number; rotationOffset?: number; visualEffect?: SlidePortraitEffect }
     > = {};
 
+    // Combine real stage items + beat virtual actors so jumps across beats resolve all actors cleanly
+    const beatVirtualList =
+      beat.virtualActors && beat.virtualActors.length > 0
+        ? beat.virtualActors
+        : stateRef.current.virtualActors || [];
+    const beatStageLookup = new Map<string, ObrImage>();
+    for (const item of effectiveStageItems) beatStageLookup.set(item.id, item);
+    for (const va of beatVirtualList) {
+      if (!beatStageLookup.has(va.id)) {
+        beatStageLookup.set(va.id, virtualActorToStageItem(va, sceneDpi));
+      }
+    }
+
     let maxGlideEndMs = 0;
 
+    // Clear previous beat's transient bubbles & reveal rings before evaluating this beat
+    clearLocalTokenBubbles();
+    clearLocalRevealRings();
+    const prevBeat = beatIdx > 0 ? activeScript.beats[beatIdx - 1] : null;
+    const prevBeatVisMap = new Map<string, boolean>(
+      (prevBeat?.tokenCues || []).map((c) => [c.tokenId, c.visible])
+    );
+
+    const batchedActions: Record<string, { action: TokenCutsceneAction; key: number }> = {};
+
     for (const cue of beat.tokenCues) {
-      const existing = sceneItems.find((i) => i.id === cue.tokenId);
+      const existing = beatStageLookup.get(cue.tokenId);
       if (!existing) continue;
 
       const startX = typeof cue.fromX === "number" ? cue.fromX : existing.position.x;
@@ -2493,11 +3034,12 @@ export function MapTheaterModal() {
         });
       }
 
-      // Only write to Owlbear Rodeo scene if position or visibility actually changed
+      // Only write to Owlbear Rodeo scene for real (non-virtual) items whose position or visibility actually changed
       const needsPosWrite = Math.hypot(cue.x - existing.position.x, cue.y - existing.position.y) > 1.5;
       const needsVisWrite = existing.visible !== cue.visible;
-      if (needsPosWrite || needsVisWrite) {
-        changedIds.push(cue.tokenId);
+      if (!isVirtualActorId(cue.tokenId) && (needsPosWrite || needsVisWrite)) {
+        changedRealIds.push(cue.tokenId);
+        if (needsVisWrite) changedVisRealIds.push(cue.tokenId);
         changedCueMap.set(cue.tokenId, cue);
         if (!pathMoved && needsPosWrite) {
           snapPending[cue.tokenId] = { x: cue.x, y: cue.y, ts: nowEpoch };
@@ -2516,7 +3058,12 @@ export function MapTheaterModal() {
         };
       }
 
-      const justRevealed = !existing.visible && cue.visible;
+      // Only auto-trigger reveal animation when transitioning sequentially from a previous beat
+      // where this actor was explicitly hidden (never hallucinate "appear" when looping to beat #1)
+      const prevWasHidden = prevBeatVisMap.has(cue.tokenId)
+        ? prevBeatVisMap.get(cue.tokenId) === false
+        : false;
+      const justRevealed = beatIdx > 0 && prevWasHidden && cue.visible;
       const autoAction: TokenCutsceneAction | undefined =
         justRevealed && (!cue.action || cue.action === "none") ? "appear" : cue.action;
       const revealRing: TokenRevealStyle | undefined = justRevealed
@@ -2526,10 +3073,7 @@ export function MapTheaterModal() {
       liveCues.push({ ...cue, action: autoAction, revealStyle: revealRing });
 
       if (autoAction && autoAction !== "none") {
-        setTokenActions((prev) => ({
-          ...prev,
-          [cue.tokenId]: { action: autoAction, key: nowEpoch + Math.random() },
-        }));
+        batchedActions[cue.tokenId] = { action: autoAction, key: nowEpoch + Math.random() };
       }
       if (cue.bubble && cue.bubble !== "none") {
         setLocalTokenBubble(cue.tokenId, cue.bubble);
@@ -2539,25 +3083,50 @@ export function MapTheaterModal() {
       }
     }
 
+    // Unconditionally replace actions so actions from another beat NEVER leak into this beat
+    setTokenActions(batchedActions);
+
     if (Object.keys(snapPending).length > 0) {
       setPendingPositions((prev) => ({ ...prev, ...snapPending }));
     }
 
     if (glidesToRun.length > 0) {
       startLocalGlides(glidesToRun, true);
+    } else {
+      clearLocalGlides();
     }
 
-    if (changedIds.length > 0) {
+    if (changedVisRealIds.length > 0) {
+      // Visibility changes must sync immediately so revealed tokens appear on player screens
       OBR.scene.items
-        .updateItems(changedIds, (items) => {
+        .updateItems(changedVisRealIds, (items) => {
           for (const item of items) {
             const cue = changedCueMap.get(item.id);
             if (!cue) continue;
-            item.position = { x: cue.x, y: cue.y };
             item.visible = cue.visible;
           }
         })
         .catch(() => {});
+    }
+
+    if (changedRealIds.length > 0) {
+      // Defer OBR scene position writes until after glides & beat transition finish so
+      // host map & sibling extensions do not storm onChange on frame 0 of the animation!
+      const posSettleMs = Math.max(460, maxGlideEndMs + 160);
+      beatEffectTimersRef.current.push(
+        setTimeout(() => {
+          OBR.scene.items
+            .updateItems(changedRealIds, (items) => {
+              for (const item of items) {
+                const cue = changedCueMap.get(item.id);
+                if (!cue) continue;
+                item.position = { x: cue.x, y: cue.y };
+                item.visible = cue.visible;
+              }
+            })
+            .catch(() => {});
+        }, posSettleMs)
+      );
     }
 
     // Layered delayed Embers spells
@@ -2621,6 +3190,12 @@ export function MapTheaterModal() {
         particleDensity: beat.particleDensity ?? 0.65,
         frameOverlay: beat.frameOverlay,
         tokenVisuals: nextTokenVisuals,
+        virtualActors: beatVirtualList.map((va) => {
+          const matchingCue = beat.tokenCues.find((c) => c.tokenId === va.id);
+          return matchingCue
+            ? { ...va, x: matchingCue.x, y: matchingCue.y, visible: matchingCue.visible }
+            : { ...va };
+        }),
       }),
       true,
       hasTransition
@@ -2633,11 +3208,14 @@ export function MapTheaterModal() {
       const fireImpact = () => {
         setImpactEvent({ kind: beat.impact!, key: Date.now() });
         if (isLiveRef.current && impactDelayMs > 0) {
-          sendSlideshowBroadcast({
-            type: "MAP_THEATER_IMPACT",
-            impact: beat.impact,
-            targetPlayerIds: targetsRef.current,
-          }).catch(() => {});
+          sendSlideshowBroadcast(
+            {
+              type: "MAP_THEATER_IMPACT",
+              impact: beat.impact,
+              targetPlayerIds: targetsRef.current,
+            },
+            "REMOTE"
+          ).catch(() => {});
         }
       };
       if (impactDelayMs <= 0) {
@@ -2648,13 +3226,16 @@ export function MapTheaterModal() {
     }
 
     if (isLiveRef.current) {
-      sendSlideshowBroadcast({
-        type: "MAP_THEATER_BEAT_CUES",
-        cues: liveCues,
-        glides: glidesToRun,
-        impact: impactDelayMs <= 0 ? beat.impact || "none" : "none",
-        targetPlayerIds: targetsRef.current,
-      }).catch(() => {});
+      sendSlideshowBroadcast(
+        {
+          type: "MAP_THEATER_BEAT_CUES",
+          cues: liveCues,
+          glides: glidesToRun,
+          impact: impactDelayMs <= 0 ? beat.impact || "none" : "none",
+          targetPlayerIds: targetsRef.current,
+        },
+        "REMOTE"
+      ).catch(() => {});
     }
 
     // Resolve effective advance mode from per-beat override or script global default
@@ -2720,52 +3301,62 @@ export function MapTheaterModal() {
     };
   }, [isAutoPlaying, activeBeatIdx, activeScript?.id]);
 
-  // Silent keyboard beat navigation in script mode
+  const playBeatRef = useRef(handlePlayBeat);
+  playBeatRef.current = handlePlayBeat;
+
+  // Silent keyboard beat navigation in script mode + Escape to cancel free stage point picking
   useEffect(() => {
-    if (role !== "GM" || studioMode !== "script" || !activeScript || activeScript.beats.length === 0) {
-      return;
-    }
+    if (role !== "GM") return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && pickSpellPointMode) {
+        e.preventDefault();
+        setPickSpellPointMode(null);
+        return;
+      }
+      if (studioMode !== "script" || !activeScript || activeScript.beats.length === 0) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       if (e.key === "ArrowRight" || e.key === " ") {
         e.preventDefault();
         setIsAutoPlaying(false);
-        handlePlayBeat(Math.min(activeScript.beats.length - 1, activeBeatIdx + 1));
+        playBeatRef.current(Math.min(activeScript.beats.length - 1, activeBeatIdx + 1));
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         setIsAutoPlaying(false);
-        handlePlayBeat(Math.max(0, activeBeatIdx - 1));
+        playBeatRef.current(Math.max(0, activeBeatIdx - 1));
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, [role, studioMode, activeScript, activeBeatIdx, pickSpellPointMode]);
 
-  // Classify scene actors by character sheet category
+  // Classify scene actors by character sheet category (GM-only inspector data)
   const actorTokens = useMemo(() => {
-    return sceneItems
+    if (role !== "GM") return [];
+    return effectiveStageItems
       .filter((i) => i.layer === "CHARACTER" || i.layer === "MOUNT")
       .map((item) => ({
         item,
         group: classifyActorGroup(item),
       }));
-  }, [sceneItems]);
+  }, [role, effectiveStageItems]);
 
   const actorGroupCounts = useMemo(() => {
     const counts = { all: actorTokens.length, party: 0, enemy: 0, other: 0 };
+    if (role !== "GM") return counts;
     for (const a of actorTokens) counts[a.group] += 1;
     return counts;
-  }, [actorTokens]);
+  }, [role, actorTokens]);
 
   const filteredActors = useMemo(() => {
+    if (role !== "GM") return [];
     if (actorFilter === "all") return actorTokens;
     return actorTokens.filter((a) => a.group === actorFilter);
-  }, [actorTokens, actorFilter]);
+  }, [role, actorTokens, actorFilter]);
 
   const selectedToken = useMemo(
-    () => sceneItems.find((i) => i.id === selectedTokenId) || null,
-    [sceneItems, selectedTokenId]
+    () => (role !== "GM" || !selectedTokenId ? null : effectiveStageItems.find((i) => i.id === selectedTokenId) || null),
+    [role, effectiveStageItems, selectedTokenId]
   );
 
   const selectedTokenDraft = selectedToken ? draftCues[selectedToken.id] : undefined;
@@ -2779,9 +3370,10 @@ export function MapTheaterModal() {
   const selectedMoveDelaySec: number = selectedTokenDraft?.delaySec ?? 0;
 
   const stagedGhostCount = useMemo(() => {
+    if (role !== "GM") return 0;
     let count = 0;
     for (const cue of Object.values(draftCues)) {
-      const item = sceneItems.find((i) => i.id === cue.tokenId);
+      const item = effectiveStageItems.find((i) => i.id === cue.tokenId);
       if (!item) continue;
       const curPos = pendingPositions[item.id] || item.position;
       const fromX = typeof cue.fromX === "number" ? cue.fromX : curPos.x;
@@ -2789,9 +3381,10 @@ export function MapTheaterModal() {
       if (Math.hypot(cue.x - fromX, cue.y - fromY) > 10) count += 1;
     }
     return count;
-  }, [draftCues, sceneItems, pendingPositions]);
+  }, [role, draftCues, effectiveStageItems, pendingPositions]);
 
   const activeEffectTags = useMemo(() => {
+    if (role !== "GM") return [];
     const tags: Array<{ key: string; label: string; color: string; onClear: () => void }> = [];
     if (theaterState.filter !== "none") {
       const f = QUICK_FILTERS.find((x) => x.id === theaterState.filter)?.label || theaterState.filter;
@@ -2839,7 +3432,7 @@ export function MapTheaterModal() {
       });
     }
     if (theaterState.followTokenId) {
-      const tok = sceneItems.find((i) => i.id === theaterState.followTokenId);
+      const tok = effectiveStageItems.find((i) => i.id === theaterState.followTokenId);
       const name = tok ? (tok as any).text?.plainText || tok.name || "角色" : "角色";
       tags.push({
         key: "follow",
@@ -2857,64 +3450,111 @@ export function MapTheaterModal() {
       });
     }
     return tags;
-  }, [theaterState, sceneItems, updateTheaterState]);
+  }, [role, theaterState, effectiveStageItems, updateTheaterState]);
 
   const followSelectOptions = useMemo(() => {
+    if (role !== "GM") return [];
     const base: Array<{ value: string; label: string; sub?: string }> = [
       { value: "", label: "不跟拍・自由定點取景" },
     ];
     for (const a of actorTokens) {
       const name = (a.item as any).text?.plainText || a.item.name || "角色";
-      const grp = a.group === "party" ? "玩家" : a.group === "enemy" ? "敵方" : "其他";
+      const grp = isVirtualActorId(a.item.id)
+        ? "檔案庫"
+        : a.group === "party"
+        ? "玩家"
+        : a.group === "enemy"
+        ? "敵方"
+        : "其他";
       base.push({ value: a.item.id, label: `跟拍：${name}`, sub: grp });
     }
     return base;
-  }, [actorTokens]);
+  }, [role, actorTokens]);
 
   const spellAnchorOptions = useMemo(() => {
+    if (role !== "GM") return [];
     const selName = selectedToken ? (selectedToken as any).text?.plainText || selectedToken.name || "未命名" : "無";
-    const prevTok = prevSelectedTokenId ? sceneItems.find((i) => i.id === prevSelectedTokenId) : null;
+    const prevTok = prevSelectedTokenId ? effectiveStageItems.find((i) => i.id === prevSelectedTokenId) : null;
     const prevName = prevTok ? (prevTok as any).text?.plainText || prevTok.name || "未命名" : "鏡頭中心";
     const list: Array<{ value: string; label: string; sub?: string }> = [
       { value: "__SELECTED__", label: `目前選中：${selName}` },
       { value: "__PREV__", label: `前次選中：${prevName}` },
       { value: "__CENTER__", label: "目前鏡頭正中央" },
     ];
+    if (customSpellSourcePos) {
+      list.push({
+        value: "__CUSTOM_SRC__",
+        label: `自選起點 (${customSpellSourcePos.x}, ${customSpellSourcePos.y})`,
+        sub: "自由點",
+      });
+    }
+    if (customSpellTargetPos) {
+      list.push({
+        value: "__CUSTOM_DST__",
+        label: `自選目標 (${customSpellTargetPos.x}, ${customSpellTargetPos.y})`,
+        sub: "自由點",
+      });
+    }
     for (const a of actorTokens) {
       const name = (a.item as any).text?.plainText || a.item.name || "角色";
-      const grp = a.group === "party" ? "玩家" : a.group === "enemy" ? "敵方" : "其他";
+      const grp = isVirtualActorId(a.item.id)
+        ? "檔案庫"
+        : a.group === "party"
+        ? "玩家"
+        : a.group === "enemy"
+        ? "敵方"
+        : "其他";
       list.push({ value: a.item.id, label: name, sub: grp });
     }
     return list;
-  }, [actorTokens, selectedToken, prevSelectedTokenId, sceneItems]);
+  }, [
+    role,
+    actorTokens,
+    selectedToken,
+    prevSelectedTokenId,
+    effectiveStageItems,
+    customSpellSourcePos,
+    customSpellTargetPos,
+  ]);
 
   const scriptSelectOptions = useMemo(() => {
+    if (role !== "GM") return [];
     return scripts.map((sc) => ({
       value: sc.id,
       label: `${sc.title}・${sc.beats.length} 拍`,
     }));
-  }, [scripts]);
+  }, [role, scripts]);
 
   // =========================================================================
-  // PLAYER VIEW: STRICT 16:9 ZERO-CHROME CINEMA STAGE
+  // PLAYER VIEW: FULL-SCREEN CINEMA BACKDROP WITH CENTERED ENLARGED 16:9 STAGE
   // =========================================================================
   if (role !== "GM") {
     return (
       <Box
         sx={{
-          width: "100%",
-          height: "100%",
-          bgcolor: "#070910",
+          width: "100vw",
+          height: "100vh",
+          bgcolor: "#090b13",
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
           overflow: "hidden",
         }}
       >
-        <Box sx={{ width: "100%", maxHeight: "100%", aspectRatio: "16 / 9", overflow: "hidden" }}>
+        <Box
+          sx={{
+            position: "relative",
+            width: "min(95vw, calc(93vh * 16 / 9))",
+            height: "min(93vh, calc(95vw * 9 / 16))",
+            borderRadius: 2.5,
+            overflow: "hidden",
+            boxShadow: "0 24px 72px rgba(0,0,0,0.88)",
+            border: "1px solid rgba(187,153,255,0.22)",
+          }}
+        >
           <MapCutsceneStage
             role="PLAYER"
-            sceneItems={sceneItems}
+            sceneItems={effectiveStageItems}
             sceneDpi={sceneDpi}
             theaterState={theaterState}
             cameraCommand={cameraCommand}
@@ -2927,6 +3567,7 @@ export function MapTheaterModal() {
             embersSpawns={embersSpawns}
             onEmbersSpawnComplete={handleEmbersSpawnComplete}
             pendingPositions={pendingPositions}
+            remoteTokenTargetsRef={remoteTokenTargetsRef}
             tokenActions={tokenActions}
             tokenBubbles={tokenBubbles}
             tokenReveals={tokenReveals}
@@ -2943,8 +3584,8 @@ export function MapTheaterModal() {
   // =========================================================================
   // GM VIEW: DUAL-MODE DIRECTOR STUDIO
   // =========================================================================
-  const bgShell = isDark ? "#1a1e30" : "#f1f5f9";
-  const bgPanel = isDark ? "#23283d" : "#ffffff";
+  const bgShell = isDark ? "#222639" : "#f1f5f9";
+  const bgPanel = isDark ? "#2d3143" : "#ffffff";
   const bgSubtle = isDark ? "rgba(0,0,0,0.24)" : "rgba(15,23,42,0.05)";
   const borderCol = isDark ? "rgba(255,255,255,0.09)" : "rgba(15,23,42,0.12)";
   const textMain = isDark ? "#f8fafc" : "#0f172a";
@@ -3055,6 +3696,9 @@ export function MapTheaterModal() {
                 cancelBeatTimers();
                 setIsAutoPlaying(false);
                 setStudioMode("live");
+                if (stateRef.current.virtualOnly) {
+                  updateTheaterState((prev) => ({ ...prev, virtualOnly: false }), true);
+                }
               }}
               sx={{
                 minWidth: 0,
@@ -3297,6 +3941,31 @@ export function MapTheaterModal() {
                 </>
               )}
 
+              {pickSpellPointMode && (
+                <Chip
+                  size="small"
+                  label={
+                    pickSpellPointMode === "source"
+                      ? "點擊舞台指定施法起點（ESC 取消）"
+                      : "點擊舞台指定施法目標（ESC 取消）"
+                  }
+                  onDelete={() => {
+                    playClickSound();
+                    setPickSpellPointMode(null);
+                  }}
+                  sx={{
+                    height: 23,
+                    fontSize: 10,
+                    fontWeight: 900,
+                    flexShrink: 0,
+                    bgcolor: pickSpellPointMode === "source" ? "rgba(56,189,248,0.24)" : "rgba(251,113,133,0.24)",
+                    color: pickSpellPointMode === "source" ? "#7dd3fc" : "#fda4af",
+                    border: `1px solid ${pickSpellPointMode === "source" ? "#38bdf8" : "#fb7185"}`,
+                    "& .MuiChip-deleteIcon": { fontSize: 13, color: "inherit" },
+                  }}
+                />
+              )}
+
               {activeEffectTags.map((tag) => (
                 <Chip
                   key={tag.key}
@@ -3407,7 +4076,7 @@ export function MapTheaterModal() {
             >
               <MapCutsceneStage
                 role="GM"
-                sceneItems={sceneItems}
+                sceneItems={effectiveStageItems}
                 sceneDpi={sceneDpi}
                 theaterState={theaterState}
                 cameraCommand={cameraCommand}
@@ -3421,6 +4090,7 @@ export function MapTheaterModal() {
                 embersSpawns={embersSpawns}
                 onEmbersSpawnComplete={handleEmbersSpawnComplete}
                 pendingPositions={pendingPositions}
+                remoteTokenTargetsRef={remoteTokenTargetsRef}
                 tokenActions={tokenActions}
                 tokenBubbles={tokenBubbles}
                 tokenReveals={tokenReveals}
@@ -3438,6 +4108,9 @@ export function MapTheaterModal() {
                 onDirectTokenDrag={handleDirectTokenDrag}
                 onInlinePromptChange={setInlinePrompt}
                 onInlinePromptSubmit={handleInlinePromptSubmit}
+                pickPointMode={pickSpellPointMode}
+                spellPointMarkers={memoSpellPointMarkers}
+                onPickStagePoint={handlePickSpellStagePoint}
               />
             </Box>
           </Box>
@@ -3468,7 +4141,7 @@ export function MapTheaterModal() {
                 size="small"
                 startIcon={<AutoFixHighRoundedIcon sx={{ fontSize: 13 }} />}
                 onClick={() => { playClickSound(); setInspectorTab("spell"); }}
-                sx={{ minWidth: 0, borderRadius: 99, py: 0.36, px: 0.3, fontSize: 10.5, fontWeight: 900, whiteSpace: "nowrap", bgcolor: inspectorTab === "spell" ? "#38bdf8" : "transparent", color: inspectorTab === "spell" ? "#0f172a" : textMuted }}
+                sx={{ minWidth: 0, borderRadius: 99, py: 0.36, px: 0.3, fontSize: 10.5, fontWeight: 900, whiteSpace: "nowrap", bgcolor: inspectorTab === "spell" ? "#bb99ff" : "transparent", color: inspectorTab === "spell" ? "#0f172a" : textMuted }}
               >
                 法術
               </Button>
@@ -3476,7 +4149,7 @@ export function MapTheaterModal() {
                 size="small"
                 startIcon={<BoltRoundedIcon sx={{ fontSize: 13 }} />}
                 onClick={() => { playClickSound(); setInspectorTab("instant"); }}
-                sx={{ minWidth: 0, borderRadius: 99, py: 0.36, px: 0.3, fontSize: 10.5, fontWeight: 900, whiteSpace: "nowrap", bgcolor: inspectorTab === "instant" ? "#fb7185" : "transparent", color: inspectorTab === "instant" ? "#0f172a" : textMuted }}
+                sx={{ minWidth: 0, borderRadius: 99, py: 0.36, px: 0.3, fontSize: 10.5, fontWeight: 900, whiteSpace: "nowrap", bgcolor: inspectorTab === "instant" ? "#bb99ff" : "transparent", color: inspectorTab === "instant" ? "#0f172a" : textMuted }}
               >
                 衝擊
               </Button>
@@ -3484,7 +4157,7 @@ export function MapTheaterModal() {
                 size="small"
                 startIcon={<TuneRoundedIcon sx={{ fontSize: 13 }} />}
                 onClick={() => { playClickSound(); setInspectorTab("director"); }}
-                sx={{ minWidth: 0, borderRadius: 99, py: 0.36, px: 0.3, fontSize: 10.5, fontWeight: 900, whiteSpace: "nowrap", bgcolor: inspectorTab === "director" ? "#34d399" : "transparent", color: inspectorTab === "director" ? "#0f172a" : textMuted }}
+                sx={{ minWidth: 0, borderRadius: 99, py: 0.36, px: 0.3, fontSize: 10.5, fontWeight: 900, whiteSpace: "nowrap", bgcolor: inspectorTab === "director" ? "#bb99ff" : "transparent", color: inspectorTab === "director" ? "#0f172a" : textMuted }}
               >
                 場景
               </Button>
@@ -3495,6 +4168,92 @@ export function MapTheaterModal() {
             {/* TAB 1: ACTOR ROSTER, DIALOGUE & TOKEN ACTIONS */}
             {inspectorTab === "actor" && (
               <Stack spacing={1.1}>
+                {studioMode === "script" && (
+                  <Box sx={{ p: 0.95, borderRadius: 2.5, bgcolor: bgSubtle, border: `1px solid ${theaterState.virtualOnly ? "rgba(187,153,255,0.5)" : borderCol}` }}>
+                    <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.5} mb={0.6}>
+                      <Typography sx={{ fontSize: 10.5, fontWeight: 900, color: "#bb99ff" }}>
+                        角色檔案庫（不改動實際棋子）
+                      </Typography>
+                      <Chip
+                        size="small"
+                        label={theaterState.virtualOnly ? "純檔案庫:開" : "純檔案庫:關"}
+                        onClick={() => {
+                          playClickSound();
+                          updateTheaterState((p) => ({ ...p, virtualOnly: !p.virtualOnly }), true);
+                        }}
+                        sx={{
+                          height: 20,
+                          fontSize: 9.5,
+                          fontWeight: 900,
+                          bgcolor: theaterState.virtualOnly ? "#bb99ff" : "rgba(255,255,255,0.08)",
+                          color: theaterState.virtualOnly ? "#0f172a" : textMuted,
+                        }}
+                      />
+                    </Stack>
+
+                    <Stack direction="row" spacing={0.5} mb={actorLibrary.length > 0 ? 0.65 : 0}>
+                      <Button
+                        fullWidth
+                        size="small"
+                        startIcon={<AddRoundedIcon sx={{ fontSize: 13 }} />}
+                        onClick={handlePickAssetsForLibrary}
+                        sx={{
+                          minWidth: 0,
+                          py: 0.3,
+                          borderRadius: 99,
+                          fontSize: 10,
+                          fontWeight: 900,
+                          bgcolor: "rgba(187,153,255,0.22)",
+                          color: "#e9d5ff",
+                        }}
+                      >
+                        OBR 圖庫選取
+                      </Button>
+                      <Button
+                        fullWidth
+                        size="small"
+                        onClick={handleImportSceneActorsToLibrary}
+                        sx={{
+                          minWidth: 0,
+                          py: 0.3,
+                          borderRadius: 99,
+                          fontSize: 10,
+                          fontWeight: 900,
+                          bgcolor: "rgba(255,255,255,0.08)",
+                          color: textMain,
+                        }}
+                      >
+                        匯入場景角色
+                      </Button>
+                    </Stack>
+
+                    {actorLibrary.length > 0 && (
+                      <Stack direction="row" spacing={0.45} sx={{ overflowX: "auto", pb: 0.2 }}>
+                        {actorLibrary.map((entry) => (
+                          <Chip
+                            key={entry.id}
+                            size="small"
+                            avatar={<img src={entry.imageUrl} alt="" style={{ width: 20, height: 20, borderRadius: "50%", objectFit: "cover" }} />}
+                            label={entry.name}
+                            onClick={() => handleSpawnVirtualActor(entry)}
+                            onDelete={() => handleDeleteLibraryActor(entry.id)}
+                            sx={{
+                              height: 24,
+                              fontSize: 10,
+                              fontWeight: "bold",
+                              flexShrink: 0,
+                              bgcolor: "rgba(187,153,255,0.14)",
+                              color: textMain,
+                              border: "1px solid rgba(187,153,255,0.3)",
+                              "& .MuiChip-deleteIcon": { fontSize: 13, color: "rgba(255,255,255,0.5)" },
+                            }}
+                          />
+                        ))}
+                      </Stack>
+                    )}
+                  </Box>
+                )}
+
                 <Box>
                   <Stack direction="row" spacing={0.35} mb={0.55}>
                     {(
@@ -3654,18 +4413,29 @@ export function MapTheaterModal() {
                 {selectedToken ? (
                   <>
                     <Box sx={{ p: 1.05, borderRadius: 2.5, bgcolor: bgSubtle, border: `1px solid ${borderCol}` }}>
-                      <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.65}>
+                      <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.65} spacing={0.5}>
                         <Typography sx={{ fontSize: 11.5, fontWeight: 900 }} noWrap>
                           {(selectedToken as any).text?.plainText || selectedToken.name || "已選棋子"}
                         </Typography>
-                        <Button
-                          size="small"
-                          startIcon={selectedToken.visible ? <VisibilityRoundedIcon sx={{ fontSize: 13 }} /> : <VisibilityOffRoundedIcon sx={{ fontSize: 13 }} />}
-                          onClick={() => handleToggleTokenVisibility(selectedToken)}
-                          sx={{ minWidth: 0, px: 1.05, py: 0.18, borderRadius: 99, fontSize: 10.5, fontWeight: 900, bgcolor: selectedToken.visible ? "rgba(52,211,153,0.2)" : "rgba(251,191,36,0.3)", color: selectedToken.visible ? "#34d399" : "#fbbf24" }}
-                        >
-                          {selectedToken.visible ? "顯示中" : "隱藏中"}
-                        </Button>
+                        <Stack direction="row" spacing={0.4} alignItems="center">
+                          {isVirtualActorId(selectedToken.id) && (
+                            <Button
+                              size="small"
+                              onClick={() => handleRemoveVirtualActor(selectedToken.id)}
+                              sx={{ minWidth: 0, px: 0.85, py: 0.18, borderRadius: 99, fontSize: 10, fontWeight: 900, bgcolor: "rgba(244,63,94,0.18)", color: "#fda4af" }}
+                            >
+                              下場
+                            </Button>
+                          )}
+                          <Button
+                            size="small"
+                            startIcon={selectedToken.visible ? <VisibilityRoundedIcon sx={{ fontSize: 13 }} /> : <VisibilityOffRoundedIcon sx={{ fontSize: 13 }} />}
+                            onClick={() => handleToggleTokenVisibility(selectedToken)}
+                            sx={{ minWidth: 0, px: 1.05, py: 0.18, borderRadius: 99, fontSize: 10.5, fontWeight: 900, bgcolor: selectedToken.visible ? "rgba(52,211,153,0.2)" : "rgba(251,191,36,0.3)", color: selectedToken.visible ? "#34d399" : "#fbbf24" }}
+                          >
+                            {selectedToken.visible ? "顯示中" : "隱藏中"}
+                          </Button>
+                        </Stack>
                       </Stack>
 
                       <Typography sx={{ fontSize: 10, color: textMuted, mb: 0.4 }}>現身效果</Typography>
@@ -3682,12 +4452,15 @@ export function MapTheaterModal() {
                               if (rv.id !== "none") {
                                 triggerLocalRevealRing(selectedToken.id, rv.id);
                                 if (isLiveRef.current) {
-                                  sendSlideshowBroadcast({
-                                    type: "MAP_THEATER_TOKEN_REVEAL",
-                                    tokenId: selectedToken.id,
-                                    style: rv.id,
-                                    targetPlayerIds: targetsRef.current,
-                                  }).catch(() => {});
+                                  sendSlideshowBroadcast(
+                                    {
+                                      type: "MAP_THEATER_TOKEN_REVEAL",
+                                      tokenId: selectedToken.id,
+                                      style: rv.id,
+                                      targetPlayerIds: targetsRef.current,
+                                    },
+                                    "REMOTE"
+                                  ).catch(() => {});
                                 }
                               }
                             }}
@@ -3887,7 +4660,7 @@ export function MapTheaterModal() {
                           value={spellSourceChoice}
                           options={spellAnchorOptions}
                           placeholder="選擇起點"
-                          accent="#38bdf8"
+                          accent="#bb99ff"
                           isDark={isDark}
                           onChange={setSpellSourceChoice}
                         />
@@ -3904,6 +4677,55 @@ export function MapTheaterModal() {
                         />
                       </Box>
                     </Box>
+
+                    <Stack direction="row" spacing={0.5}>
+                      <Button
+                        fullWidth
+                        size="small"
+                        startIcon={<CenterFocusStrongRoundedIcon sx={{ fontSize: 13 }} />}
+                        onClick={() => {
+                          playClickSound();
+                          setPickSpellPointMode((m) => (m === "source" ? null : "source"));
+                        }}
+                        sx={{
+                          minWidth: 0,
+                          py: 0.28,
+                          borderRadius: 99,
+                          fontSize: 10,
+                          fontWeight: 900,
+                          bgcolor:
+                            pickSpellPointMode === "source"
+                              ? "#bb99ff"
+                              : "rgba(187,153,255,0.16)",
+                          color: pickSpellPointMode === "source" ? "#0f172a" : "#e9d5ff",
+                        }}
+                      >
+                        {pickSpellPointMode === "source" ? "點擊舞台選點中..." : "點舞台選起點"}
+                      </Button>
+                      <Button
+                        fullWidth
+                        size="small"
+                        startIcon={<CenterFocusStrongRoundedIcon sx={{ fontSize: 13 }} />}
+                        onClick={() => {
+                          playClickSound();
+                          setPickSpellPointMode((m) => (m === "target" ? null : "target"));
+                        }}
+                        sx={{
+                          minWidth: 0,
+                          py: 0.28,
+                          borderRadius: 99,
+                          fontSize: 10,
+                          fontWeight: 900,
+                          bgcolor:
+                            pickSpellPointMode === "target"
+                              ? "#fb7185"
+                              : "rgba(251,113,133,0.16)",
+                          color: pickSpellPointMode === "target" ? "#0f172a" : "#fecdd3",
+                        }}
+                      >
+                        {pickSpellPointMode === "target" ? "點擊舞台選點中..." : "點舞台選目標"}
+                      </Button>
+                    </Stack>
 
                     {studioMode === "script" && (
                       <Stack direction="row" alignItems="center" spacing={1}>
@@ -4370,7 +5192,39 @@ export function MapTheaterModal() {
                   "#c084fc",
                   <Stack spacing={0.95}>
                     <Box>
-                      <Typography sx={{ fontSize: 10.5, fontWeight: 900, color: textMuted, mb: 0.4 }}>低飽和電影光霧</Typography>
+                      <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.4}>
+                        <Typography sx={{ fontSize: 10.5, fontWeight: 900, color: textMuted }}>低飽和電影光霧</Typography>
+                        {(theaterState.mistLayer !== "none" ||
+                          theaterState.particles !== "none" ||
+                          theaterState.filter !== "none" ||
+                          theaterState.frameOverlay !== "none") && (
+                          <Chip
+                            size="small"
+                            label="一鍵清空視覺"
+                            onClick={() => {
+                              playClickSound();
+                              updateTheaterState(
+                                (p) => ({
+                                  ...p,
+                                  mistLayer: "none",
+                                  particles: "none",
+                                  filter: "none",
+                                  frameOverlay: "none",
+                                }),
+                                true
+                              );
+                            }}
+                            sx={{
+                              height: 19,
+                              fontSize: 9.5,
+                              fontWeight: 900,
+                              bgcolor: "rgba(244,63,94,0.18)",
+                              color: "#fda4af",
+                              "&:hover": { bgcolor: "rgba(244,63,94,0.3)" },
+                            }}
+                          />
+                        )}
+                      </Stack>
                       <Stack direction="row" spacing={0.35} flexWrap="wrap" useFlexGap>
                         {QUICK_MIST.map((m) => (
                           <Chip key={m.id} size="small" label={m.label} onClick={() => { playClickSound(); updateTheaterState((p) => ({ ...p, mistLayer: m.id }), true); }} sx={{ height: 21, fontSize: 10, fontWeight: "bold", bgcolor: theaterState.mistLayer === m.id ? "#a78bfa" : "rgba(255,255,255,0.07)", color: theaterState.mistLayer === m.id ? "#0f172a" : textMain }} />

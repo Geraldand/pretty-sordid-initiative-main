@@ -518,6 +518,17 @@ export function parseCollabState(meta: Metadata): RoomCollabState {
   };
 }
 
+const utf8Encoder = new TextEncoder();
+
+export function getUtf8ByteLength(value: unknown): number {
+  try {
+    const str = typeof value === "string" ? value : JSON.stringify(value);
+    return utf8Encoder.encode(str || "").length;
+  } catch {
+    return 0;
+  }
+}
+
 export async function saveCollabState(next: RoomCollabState): Promise<void> {
   const compactEnvRules = next.envRules.map((rule) => {
     const preset = ENV_RULE_PRESETS.find((p) => p.id === rule.id || p.label === rule.label);
@@ -557,7 +568,7 @@ export async function saveCollabState(next: RoomCollabState): Promise<void> {
 
     const rawCustom = roomMeta[customKey];
     if (Array.isArray(rawCustom)) {
-      const needsShrink = JSON.stringify(rawCustom).length > 3500;
+      const needsShrink = getUtf8ByteLength(rawCustom) > 5500;
       const sanitizedCustom = await Promise.all(
         rawCustom.map(async (entry: any) => {
           const base = stripNullish(entry);
@@ -566,9 +577,9 @@ export async function saveCollabState(next: RoomCollabState): Promise<void> {
             base &&
             typeof base.iconUrl === "string" &&
             base.iconUrl.startsWith("data:image/") &&
-            base.iconUrl.length > 1200
+            base.iconUrl.length > 900
           ) {
-            const smaller = await shrinkDataUrl(base.iconUrl, 48);
+            const smaller = await shrinkDataUrl(base.iconUrl, 40);
             return { ...base, iconUrl: smaller };
           }
           return base;
@@ -577,6 +588,11 @@ export async function saveCollabState(next: RoomCollabState): Promise<void> {
       if (needsShrink) {
         updates[customKey] = sanitizedCustom;
       }
+    }
+
+    const projected = { ...roomMeta, ...updates };
+    if (getUtf8ByteLength(projected) > 15200) {
+      OBR.notification.show("房間狀態資料接近 16KB 上限，請減少自訂狀態圖片", "WARNING").catch(() => {});
     }
 
     await OBR.room.setMetadata(updates);

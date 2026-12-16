@@ -12,8 +12,8 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden !important;
+  background-color: #222639;
 }
-@import url("https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=LXGW+WenKai+TC:wght@400;700&family=Noto+Sans+TC:wght@400;500;700;900&family=Noto+Serif+TC:wght@400;700;900&family=Yuji+Boku&family=Zen+Maru+Gothic:wght@500;700;900&display=swap");
 body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Roboto", "Oxygen",
@@ -70,32 +70,6 @@ input[type="number"] {
   0%, 100% {
     transform: scale(1);
     opacity: 0.92;
-  }
-  50% {
-    transform: scale(1.16);
-    opacity: 1;
-  }
-}
-
-.status-orb-pulse {
-  animation: orbPulse 2.4s ease-in-out infinite;
-}
-/* Hide native browser number input spin buttons */
-input[type="number"]::-webkit-outer-spin-button,
-input[type="number"]::-webkit-inner-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
-}
-
-input[type="number"] {
-  -moz-appearance: textfield;
-  appearance: textfield;
-}
-
-@keyframes orbPulse {
-  0%, 100% {
-    transform: scale(1);
-    opacity: 0.9;
   }
   50% {
     transform: scale(1.16);
@@ -218,76 +192,85 @@ input[type="number"] {
 .slide-kenburns {
   animation: kenBurnsZoom 14s ease-out forwards;
 }
-/* Slideshow transitions, camera motions, mist overlays, particles, text FX, and portraits */
+/* GPU-only lightweight beat transitions (ZERO filter: on battlemap DOM for 60fps on low-end PCs) */
 @keyframes slideFadeIn {
   from { opacity: 0; }
   to { opacity: 1; }
 }
 
 @keyframes slideBlackoutIn {
-  0% { opacity: 0; filter: brightness(0); }
-  100% { opacity: 1; filter: brightness(1); }
+  0% { opacity: 0; }
+  100% { opacity: 1; }
 }
 
 @keyframes slideWhiteoutIn {
-  0% { opacity: 0; filter: brightness(2.6); }
-  100% { opacity: 1; filter: brightness(1); }
+  0% { opacity: 0.25; }
+  100% { opacity: 1; }
 }
 
 @keyframes slideIrisIn {
-  0% { clip-path: circle(0% at 50% 50%); opacity: 0.4; }
+  0% { clip-path: circle(8% at 50% 50%); opacity: 0.4; }
   100% { clip-path: circle(90% at 50% 50%); opacity: 1; }
 }
 
 @keyframes slidePushLeft {
-  0% { transform: translate3d(10%, 0, 0); opacity: 0; }
+  0% { transform: translate3d(8%, 0, 0); opacity: 0; }
   100% { transform: translate3d(0, 0, 0); opacity: 1; }
 }
 
 @keyframes slidePushRight {
-  0% { transform: translate3d(-10%, 0, 0); opacity: 0; }
+  0% { transform: translate3d(-8%, 0, 0); opacity: 0; }
   100% { transform: translate3d(0, 0, 0); opacity: 1; }
 }
 
 @keyframes slideCurtainIn {
-  0% { clip-path: inset(0 50% 0 50%); opacity: 0.4; }
+  0% { clip-path: inset(0 46% 0 46%); opacity: 0.4; }
   100% { clip-path: inset(0 0 0 0); opacity: 1; }
 }
 
 @keyframes slideBlurIn {
-  0% { filter: blur(18px) brightness(0.7); opacity: 0; transform: scale(1.04); }
-  100% { filter: blur(0) brightness(1); opacity: 1; transform: scale(1); }
+  0% { opacity: 0; transform: scale(1.03); }
+  100% { opacity: 1; transform: scale(1); }
 }
 
 @keyframes slideGlitchIn {
-  0% { opacity: 0; transform: translate3d(-12px, 0, 0) skewX(8deg); filter: hue-rotate(90deg) contrast(1.8); }
-  25% { opacity: 0.9; transform: translate3d(10px, 0, 0) skewX(-6deg); filter: hue-rotate(-60deg); }
-  55% { transform: translate3d(-5px, 0, 0) skewX(3deg); }
-  100% { opacity: 1; transform: translate3d(0, 0, 0) skewX(0deg); filter: none; }
+  0% { opacity: 0; transform: translate3d(-10px, 0, 0) skewX(6deg); }
+  30% { opacity: 0.92; transform: translate3d(8px, 0, 0) skewX(-5deg); }
+  65% { transform: translate3d(-4px, 0, 0) skewX(2deg); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) skewX(0deg); }
 }
 
 @keyframes slideSlashCutIn {
-  0% { clip-path: polygon(0 0, 0 0, 0 100%, 0 100%); opacity: 0.5; }
+  0% { clip-path: polygon(0 0, 0 0, 0 100%, 0 100%); opacity: 0.45; }
   100% { clip-path: polygon(0 0, 120% 0, 100% 100%, 0 100%); opacity: 1; }
 }
 
 @keyframes slideBurnIn {
-  0% { opacity: 0; filter: sepia(1) contrast(2.2) brightness(0.35); }
-  50% { opacity: 0.85; filter: sepia(0.6) contrast(1.4) brightness(1.15); }
-  100% { opacity: 1; filter: none; }
+  0% { opacity: 0.15; transform: scale(1.02); }
+  100% { opacity: 1; transform: scale(1); }
 }
 
-.slide-fade-in { animation: slideFadeIn 0.42s ease-out forwards; }
-.slide-blackout-in { animation: slideBlackoutIn 0.65s ease-out forwards; }
-.slide-whiteout-in { animation: slideWhiteoutIn 0.65s ease-out forwards; }
-.slide-iris-in { animation: slideIrisIn 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-.slide-push-left { animation: slidePushLeft 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-.slide-push-right { animation: slidePushRight 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-.slide-curtain-in { animation: slideCurtainIn 0.65s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-.slide-blur-in { animation: slideBlurIn 0.65s ease-out forwards; }
-.slide-glitch-in { animation: slideGlitchIn 0.42s steps(2, end) forwards; }
-.slide-slash-in { animation: slideSlashCutIn 0.48s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-.slide-burn-in { animation: slideBurnIn 0.75s ease-out forwards; }
+@keyframes transitionOverlayFadeOut {
+  0% { opacity: 1; transform: scale(1.04); }
+  100% { opacity: 0; transform: scale(1); }
+}
+
+.transition-overlay-fade {
+  animation: transitionOverlayFadeOut 0.62s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: opacity, transform;
+}
+
+.slide-fade-in { animation: slideFadeIn 0.34s ease-out forwards; }
+.slide-blackout-in { animation: slideBlackoutIn 0.48s ease-out forwards; }
+.slide-whiteout-in { animation: slideWhiteoutIn 0.48s ease-out forwards; }
+.slide-iris-in { animation: slideIrisIn 0.54s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+.slide-push-left { animation: slidePushLeft 0.36s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+.slide-push-right { animation: slidePushRight 0.36s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+.slide-curtain-in { animation: slideCurtainIn 0.52s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+.slide-blur-in { animation: slideBlurIn 0.44s ease-out forwards; }
+.slide-glitch-in { animation: slideGlitchIn 0.34s steps(2, end) forwards; }
+.slide-slash-in { animation: slideSlashCutIn 0.4s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+.slide-burn-in { animation: slideBurnIn 0.52s ease-out forwards; }
 
 /* 14 camera motion loops */
 @keyframes camZoomIn {
@@ -829,8 +812,8 @@ input[type="number"] {
 }
 
 @keyframes impactShockwaveRing {
-  0% { transform: translate(-50%, -50%) scale(0.08); opacity: 0.95; border-width: 10px; }
-  100% { transform: translate(-50%, -50%) scale(2.6); opacity: 0; border-width: 1px; }
+  0% { transform: translate3d(-50%, -50%, 0) scale(0.08); opacity: 0.95; }
+  100% { transform: translate3d(-50%, -50%, 0) scale(2.6); opacity: 0; }
 }
 
 @keyframes impactHolyPillar {
@@ -872,32 +855,31 @@ input[type="number"] {
 .impact-fire-bloom { animation: impactFireBloom 1.05s ease-out forwards; }
 .impact-frost-snap { animation: impactFrostSnap 1.25s ease-out forwards; }
 .impact-cross-slash-b { animation: impactCrossSlashB 0.56s cubic-bezier(0.22, 1, 0.36, 1) 0.1s forwards; }
-/* Additional beat transitions for map theater */
+/* Additional beat transitions for map theater (pure transform/opacity — zero filter lag) */
 @keyframes slideVerticalCurtain {
   0% { clip-path: inset(50% 0 50% 0); opacity: 0.4; }
   100% { clip-path: inset(0 0 0 0); opacity: 1; }
 }
 
 @keyframes slideHolyBloom {
-  0% { opacity: 0; filter: brightness(2.8) saturate(1.4) blur(6px); transform: scale(1.06); }
-  100% { opacity: 1; filter: none; transform: scale(1); }
+  0% { opacity: 0.2; transform: scale(1.04); }
+  100% { opacity: 1; transform: scale(1); }
 }
 
 @keyframes slideBloodWash {
-  0% { opacity: 0; filter: sepia(1) hue-rotate(-52deg) saturate(3.2) brightness(0.45); }
-  45% { opacity: 0.85; filter: sepia(0.6) hue-rotate(-45deg) saturate(2.2) brightness(0.8); }
-  100% { opacity: 1; filter: none; }
+  0% { opacity: 0.25; transform: scale(1.02); }
+  100% { opacity: 1; transform: scale(1); }
 }
 
 @keyframes slideSwirlIn {
-  0% { opacity: 0; transform: scale(1.18) rotate(-5deg); filter: blur(8px); }
-  100% { opacity: 1; transform: scale(1) rotate(0deg); filter: none; }
+  0% { opacity: 0; transform: scale(1.12) rotate(-3.5deg); }
+  100% { opacity: 1; transform: scale(1) rotate(0deg); }
 }
 
-.slide-vertical-curtain { animation: slideVerticalCurtain 0.62s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-.slide-holy-bloom { animation: slideHolyBloom 0.78s ease-out forwards; }
-.slide-blood-wash { animation: slideBloodWash 0.78s ease-out forwards; }
-.slide-swirl-in { animation: slideSwirlIn 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+.slide-vertical-curtain { animation: slideVerticalCurtain 0.54s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+.slide-holy-bloom { animation: slideHolyBloom 0.58s ease-out forwards; }
+.slide-blood-wash { animation: slideBloodWash 0.58s ease-out forwards; }
+.slide-swirl-in { animation: slideSwirlIn 0.54s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
 
 /* Additional dialogue text animations */
 @keyframes textGoldGlow {

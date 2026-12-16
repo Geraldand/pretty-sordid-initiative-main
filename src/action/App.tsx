@@ -17,16 +17,21 @@ import addThemeToBody from "../helpers/addThemeToBody";
 import { extractCharacterSnapshot } from "../helpers/characterSheetBridge";
 import {
   DEFAULT_COLLAB_STATE,
-  TIME_PERIODS,
   RoomCollabState,
+  TIME_PERIODS,
   parseCollabState,
   getBoundTokenId,
   setBoundTokenId,
   openCenteredSubModal,
 } from "../helpers/roomCollabStore";
+import {
+  CombatEventEntry,
+  extractCombatEventsFromSceneMeta,
+} from "../helpers/turnEngine";
+import { TokenStatus, formatStatusDuration } from "../components/InitiativeItem";
 import { UNIT_INSPECT_MODAL_ID } from "../modals/UnitInspectModal";
 import { STATUS_WORKSHOP_MODAL_ID } from "../settings/SettingsButton";
-import { WelcomeScreen } from "../components/WelcomeScreen";
+import { WelcomeScreen, WelcomeActiveStatusSummary } from "../components/WelcomeScreen";
 import { playClickSound, unlockAllAudio } from "../helpers/sound";
 
 const addIcon = new URL("../assets/add.svg#icon", import.meta.url).toString();
@@ -46,6 +51,8 @@ export function App() {
   const [collabState, setCollabState] = useState<RoomCollabState>(DEFAULT_COLLAB_STATE);
 
   const [partyChoices, setPartyChoices] = useState<BindableCharacter[]>([]);
+  const [activeStatusSummaries, setActiveStatusSummaries] = useState<WelcomeActiveStatusSummary[]>([]);
+  const [combatEvents, setCombatEvents] = useState<CombatEventEntry[]>([]);
   const [boundTokenId, setLocalBoundTokenId] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
 
@@ -90,11 +97,11 @@ export function App() {
 
   useEffect(() => {
     const handleRoomMetadataChange = (roomMetadata: Metadata) => {
-      setZipperInitiativeEnabled(
+      setZipperInitiativeEnabled((prev) =>
         readBooleanFromMetadata(
           roomMetadata,
           ZIPPER_INITIATIVE_ENABLED_METADATA_ID,
-          zipperInitiativeEnabled
+          prev
         )
       );
       setCollabState(parseCollabState(roomMetadata));
@@ -103,23 +110,47 @@ export function App() {
     return OBR.room.onMetadataChange(handleRoomMetadataChange);
   }, []);
 
+  useEffect(() => {
+    if (!sceneReady) return;
+    const syncSceneMeta = (meta: Metadata) => {
+      setCombatEvents(extractCombatEventsFromSceneMeta(meta));
+    };
+    OBR.scene.getMetadata().then(syncSceneMeta);
+    return OBR.scene.onMetadataChange(syncSceneMeta);
+  }, [sceneReady]);
+
   // Load adventuring party members for player binding
   useEffect(() => {
     if (!sceneReady) return;
     setLocalBoundTokenId(getBoundTokenId());
 
     const parseParty = (items: Item[]) => {
+      const initKey = getPluginId("metadata");
       const candidates: Array<BindableCharacter & { isPlayerCat: boolean }> = [];
+      const summaries: WelcomeActiveStatusSummary[] = [];
       for (const item of items) {
         if (!isImage(item) || (item.layer !== "CHARACTER" && item.layer !== "MOUNT")) continue;
         if (!item.visible) continue;
         const meta = (item.metadata || {}) as Record<string, any>;
         if (Object.keys(meta).some((k) => k.startsWith("eu.armindo.embers"))) continue;
+        const displayName = (item as any).text?.plainText || item.name || "未命名";
+        const initMeta = meta[initKey] as { statuses?: TokenStatus[] } | undefined;
+        if (Array.isArray(initMeta?.statuses)) {
+          for (const st of initMeta.statuses) {
+            if (st.duration !== 0) {
+              summaries.push({
+                tokenName: displayName,
+                statusName: st.name,
+                durationLabel: formatStatusDuration(st.duration, st.unit),
+              });
+            }
+          }
+        }
         const snap = extractCharacterSnapshot(item);
         if (!snap.hasSheet || snap.sheetPermission !== "edit") continue;
         candidates.push({
           id: item.id,
-          name: (item as any).text?.plainText || item.name || "未命名",
+          name: displayName,
           url: item.image.url,
           isPlayerCat: snap.sheetCategory === "player",
         });
@@ -128,6 +159,7 @@ export function App() {
         ? candidates.filter((c) => c.isPlayerCat)
         : candidates;
       setPartyChoices(prioritized);
+      setActiveStatusSummaries(summaries);
     };
 
     OBR.scene.items.getItems().then(parseParty);
@@ -254,20 +286,38 @@ export function App() {
     setSessionGate("ready");
   };
 
+  const handleBindCharacter = (tokenId: string) => {
+    setBoundTokenId(tokenId);
+    setLocalBoundTokenId(tokenId);
+    setPickerOpen(false);
+  };
+
+  const currentPeriod = TIME_PERIODS[collabState.timeIndex] || TIME_PERIODS[1];
+
   if (sessionGate === "checking") {
-    return <Box sx={{ height: "100vh", bgcolor: theme.palette.background.default }} />;
+    return <Box sx={{ height: "100vh", background: currentPeriod.pageBackground }} />;
   }
 
   if (sessionGate === "welcome") {
-    return <WelcomeScreen role={role} onStart={handleStartSession} />;
+    return (
+      <WelcomeScreen
+        role={role}
+        collabState={collabState}
+        combatEvents={combatEvents}
+        partyChoices={partyChoices}
+        activeStatusSummaries={activeStatusSummaries}
+        boundTokenId={boundTokenId}
+        onBindToken={handleBindCharacter}
+        onStart={handleStartSession}
+      />
+    );
   }
 
   if (!sceneReady) {
-    return <InitiativeHeader subtitle="開啟一個場景以使用指揮中樞" />;
+    return <InitiativeHeader subtitle="開啟場景以使用先攻介面" />;
   }
 
   const boundChar = partyChoices.find((c) => c.id === boundTokenId) || null;
-  const currentPeriod = TIME_PERIODS[collabState.timeIndex] || TIME_PERIODS[1];
   const hasRestReadyActivity = collabState.campRest.readyTokenIds.length > 0;
 
   return (
@@ -277,7 +327,7 @@ export function App() {
         flexDirection: "column",
         height: "100vh",
         background: currentPeriod.pageBackground,
-        transition: "background 0.6s ease",
+        transition: "background 0.45s ease",
         overflow: "hidden",
       }}
     >
@@ -370,9 +420,9 @@ export function App() {
                   py: 0.45,
                   borderRadius: 99,
                   cursor: "pointer",
-                  bgcolor: boundChar ? "rgba(56,189,248,0.12)" : "rgba(251,191,36,0.14)",
-                  border: boundChar ? "1px solid rgba(56,189,248,0.32)" : "1px solid rgba(251,191,36,0.38)",
-                  "&:hover": { filter: "brightness(1.12)" },
+                  bgcolor: boundChar ? "rgba(156,129,216,0.18)" : "rgba(251,191,36,0.14)",
+                  border: boundChar ? "1px solid rgba(187,153,255,0.38)" : "1px solid rgba(251,191,36,0.38)",
+                  "&:hover": { filter: "brightness(1.1)" },
                 }}
               >
                 <Stack direction="row" alignItems="center" spacing={0.75} sx={{ minWidth: 0 }}>
@@ -381,8 +431,8 @@ export function App() {
                   ) : (
                     <PersonPinRoundedIcon sx={{ fontSize: 16, color: "#fcd34d" }} />
                   )}
-                  <Typography sx={{ fontSize: 11, fontWeight: "bold", color: boundChar ? "#7dd3fc" : "#fcd34d" }} noWrap>
-                    {boundChar ? `我的角色：${boundChar.name}` : "綁定角色以啟用回合提醒"}
+                  <Typography sx={{ fontSize: 11, fontWeight: "bold", color: boundChar ? "#d8b4fe" : "#fcd34d" }} noWrap>
+                    {boundChar ? `角色：${boundChar.name}` : "選擇角色以接收狀態提醒"}
                   </Typography>
                 </Stack>
                 <Typography sx={{ fontSize: 10, color: "rgba(255,255,255,0.55)", flexShrink: 0 }}>
@@ -390,7 +440,7 @@ export function App() {
                 </Typography>
               </Stack>
             ) : (
-              <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap sx={{ p: 0.75, borderRadius: 2.5, bgcolor: "rgba(0,0,0,0.32)" }}>
+              <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap sx={{ p: 0.75, borderRadius: 2.5, bgcolor: "#2d3143" }}>
                 {partyChoices.map((ch) => (
                   <Chip
                     key={ch.id}
@@ -399,16 +449,14 @@ export function App() {
                     label={ch.name}
                     onClick={() => {
                       playClickSound();
-                      setBoundTokenId(ch.id);
-                      setLocalBoundTokenId(ch.id);
-                      setPickerOpen(false);
+                      handleBindCharacter(ch.id);
                     }}
                     sx={{
                       fontSize: 11,
                       fontWeight: "bold",
-                      bgcolor: boundTokenId === ch.id ? "#38bdf8" : "rgba(255,255,255,0.08)",
+                      bgcolor: boundTokenId === ch.id ? "#bb99ff" : "rgba(255,255,255,0.08)",
                       color: boundTokenId === ch.id ? "#0f172a" : "white",
-                      "&:hover": { bgcolor: boundTokenId === ch.id ? "#7dd3fc" : "rgba(255,255,255,0.16)" },
+                      "&:hover": { bgcolor: boundTokenId === ch.id ? "#c9adff" : "rgba(255,255,255,0.16)" },
                     }}
                   />
                 ))}

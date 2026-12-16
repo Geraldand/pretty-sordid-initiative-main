@@ -11,7 +11,6 @@ import {
 } from "@mui/material";
 import CloseIcon from "@mui/icons-material/Close";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
-import CasinoRoundedIcon from "@mui/icons-material/CasinoRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import CenterFocusStrongRoundedIcon from "@mui/icons-material/CenterFocusStrongRounded";
 import LinkRoundedIcon from "@mui/icons-material/LinkRounded";
@@ -20,6 +19,7 @@ import {
   StatusDurationUnit,
   StatusTone,
   TokenStatus,
+  StatusMechanicalEffects,
   formatStatusDuration,
   cleanTokenStatus,
 } from "../components/InitiativeItem";
@@ -28,6 +28,7 @@ import {
   CustomStatusDef,
   STATUS_TONE_STYLES,
   findStatusDef,
+  formatStatusEffectsTags,
 } from "../helpers/statusConfig";
 import { StatusIcon } from "../components/StatusIcon";
 import { FloatingHoverCard } from "../components/FloatingHoverCard";
@@ -37,10 +38,9 @@ import {
   getFuzzyHealthStatus,
   clearCharacterConcentration,
   clearLinkedConcentrationStatuses,
-  updateCharacterDeathSaves,
-  rollD20WithBonus,
+  applyStatusTempHpIfNeeded,
 } from "../helpers/characterSheetBridge";
-import { playClickSound, playRollSound } from "../helpers/sound";
+import { playClickSound } from "../helpers/sound";
 import { panToItem } from "../helpers/findItem";
 import { openStatusWorkshopModal } from "../settings/SettingsButton";
 
@@ -124,8 +124,9 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
 
   const allStatusDefs = useMemo(
     () => [
-      ...DEFAULT_STATUSES,
+      ...DEFAULT_STATUSES.map((s) => ({ ...s, id: undefined as string | undefined, isCustom: false })),
       ...customStatuses.map((c) => ({
+        id: c.id || c.name,
         name: c.name,
         conditionId: undefined,
         tone: (c.tone || "control") as StatusTone,
@@ -133,6 +134,8 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
         iconUrl: c.iconUrl,
         category: c.category || "自訂",
         description: c.description || "",
+        effects: c.effects,
+        isCustom: true,
       })),
     ],
     [customStatuses]
@@ -146,7 +149,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
 
   if (!tokenItem || !isImage(tokenItem)) {
     return (
-      <Box sx={{ height: "100vh", width: "100vw", bgcolor: "#1e2235", color: "white", display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <Box sx={{ height: "100vh", width: "100vw", bgcolor: "#222639", color: "white", display: "flex", alignItems: "center", justifyContent: "center" }}>
         <Typography sx={{ fontSize: 13, color: "rgba(255,255,255,0.5)" }}>找不到目標單位</Typography>
       </Box>
     );
@@ -163,7 +166,6 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
 
   const canSeeExact = role === "GM" || (sheet.hasSheet && sheet.sheetPermission === "edit");
   const canOperateSheet = role === "GM" || (sheet.hasSheet && sheet.sheetPermission === "edit");
-  const isDowned = canSeeExact && sheet.hasSheet && sheet.maxHp > 0 && sheet.hp <= 0;
   const fuzzy = getFuzzyHealthStatus(sheet.hp, sheet.maxHp);
 
   const writeStatuses = async (nextStatuses: TokenStatus[]) => {
@@ -183,11 +185,14 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
   };
 
   const handleQuickToggleStatus = async (def: {
+    id?: string;
     name: string;
     iconKey?: string;
     iconUrl?: string;
     tone?: StatusTone;
     description?: string;
+    effects?: StatusMechanicalEffects;
+    isCustom?: boolean;
   }) => {
     if (role !== "GM") return;
     playClickSound();
@@ -208,12 +213,18 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
       duration: preset.duration,
       unit: preset.unit,
       iconKey: def.iconKey,
-      iconUrl: def.iconUrl,
+      customStatusId: def.isCustom ? def.id || def.name : undefined,
+      iconUrl: def.isCustom ? undefined : def.iconUrl,
       tone: def.tone || "control",
       description: def.description,
+      effects: def.effects,
+      source: "DM 設定",
       isConcentration: def.name === "專注",
     });
     await writeStatuses([...statuses, entry]);
+    if (def.effects?.tempHp && def.effects.tempHp > 0) {
+      await applyStatusTempHpIfNeeded([tokenItem.id], def.effects.tempHp, def.name);
+    }
   };
 
   const handleMutateStatus = async (
@@ -254,7 +265,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
         width: "100vw",
         display: "flex",
         flexDirection: "column",
-        bgcolor: "#1e2235",
+        bgcolor: "#222639",
         color: "#f8fafc",
         overflow: "hidden",
       }}
@@ -264,7 +275,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
         direction="row"
         alignItems="center"
         justifyContent="space-between"
-        sx={{ px: 2.25, py: 1.5, bgcolor: "#25293e", borderBottom: "1px solid rgba(255,255,255,0.08)", flexShrink: 0 }}
+        sx={{ px: 2.25, py: 1.5, bgcolor: "#2d3143", borderBottom: "1px solid rgba(255,255,255,0.08)", flexShrink: 0 }}
       >
         <Stack direction="row" alignItems="center" spacing={1.25} sx={{ minWidth: 0 }}>
           <Avatar
@@ -496,59 +507,6 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
             </Stack>
           )}
 
-          {isDowned && (
-            <Stack
-              direction="row"
-              alignItems="center"
-              justifyContent="space-between"
-              sx={{ p: 1.35, borderRadius: 3, bgcolor: "rgba(244,63,94,0.14)", border: "1px solid rgba(251,113,133,0.4)" }}
-            >
-              <Stack direction="row" spacing={1.5}>
-                <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "#34d399" }}>
-                  成功 {sheet.deathSaves.successes}/3
-                </Typography>
-                <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "#fb7185" }}>
-                  失敗 {sheet.deathSaves.failures}/3
-                </Typography>
-              </Stack>
-              <Button
-                size="small"
-                startIcon={<CasinoRoundedIcon sx={{ fontSize: 15 }} />}
-                onClick={() => {
-                  playRollSound();
-                  const res = rollD20WithBonus(-(sheet.exhaustion * 2));
-                  const next = { ...sheet.deathSaves };
-                  if (res.raw === 20) {
-                    OBR.notification.show(`${tokenName} 死亡豁免自然 20，恢復 1 點生命`, "SUCCESS").catch(() => {});
-                  } else if (res.raw === 1) {
-                    next.failures = Math.min(3, next.failures + 2);
-                    updateCharacterDeathSaves(tokenItem.id, next);
-                    OBR.notification.show(`${tokenName} 死亡豁免自然 1，累積兩次失敗`, "ERROR").catch(() => {});
-                  } else if (res.total >= 10) {
-                    next.successes = Math.min(3, next.successes + 1);
-                    updateCharacterDeathSaves(tokenItem.id, next);
-                    OBR.notification.show(`${tokenName} 死亡豁免 ${res.total}：成功`, "SUCCESS").catch(() => {});
-                  } else {
-                    next.failures = Math.min(3, next.failures + 1);
-                    updateCharacterDeathSaves(tokenItem.id, next);
-                    OBR.notification.show(`${tokenName} 死亡豁免 ${res.total}：失敗`, "WARNING").catch(() => {});
-                  }
-                }}
-                sx={{
-                  borderRadius: 99,
-                  bgcolor: "#bb99ff",
-                  color: "#0f172a",
-                  fontWeight: "bold",
-                  fontSize: 11,
-                  px: 1.75,
-                  "&:hover": { bgcolor: "#c9adff" },
-                }}
-              >
-                擲死亡豁免
-              </Button>
-            </Stack>
-          )}
-
           {/* Active statuses */}
           <Box>
             <Typography sx={{ fontSize: 12, fontWeight: "bold", color: "rgba(255,255,255,0.6)", mb: 0.75 }}>
@@ -563,10 +521,11 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
             ) : (
               <Stack spacing={0.8}>
                 {statuses.map((st) => {
-                  const def = findStatusDef(st.name, customStatuses);
+                  const def = findStatusDef(st.name, customStatuses, st.customStatusId);
                   const tone = (st.tone || def?.tone || "control") as StatusTone;
                   const style = STATUS_TONE_STYLES[tone];
                   const desc = st.description || def?.description || "無詳細規則說明。";
+                  const effTags = formatStatusEffectsTags(st.effects || def?.effects, st.name);
 
                   return (
                     <Box
@@ -579,7 +538,7 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
                       }}
                     >
                       <Stack direction="row" alignItems="center" justifyContent="space-between" mb={0.4} gap={1}>
-                        <Stack direction="row" alignItems="center" spacing={0.85} sx={{ minWidth: 0 }}>
+                        <Stack direction="row" alignItems="center" spacing={0.85} sx={{ minWidth: 0, flexWrap: "wrap" }} useFlexGap>
                           <StatusIcon
                             iconKey={st.iconKey || def?.iconKey}
                             iconUrl={st.iconUrl || def?.iconUrl}
@@ -590,6 +549,14 @@ export function UnitInspectModal({ forcedTokenId }: { forcedTokenId?: string }) 
                           <Typography sx={{ fontSize: 13, fontWeight: 900, color: style.color }} noWrap>
                             {st.name}
                           </Typography>
+                          {effTags.map((tg, i) => (
+                            <Chip
+                              key={i}
+                              size="small"
+                              label={tg}
+                              sx={{ height: 19, bgcolor: "rgba(187,153,255,0.2)", color: "#e9d5ff", fontSize: 10, fontWeight: "bold" }}
+                            />
+                          ))}
                           {st.linkedCasterName && (
                             <Chip
                               size="small"
